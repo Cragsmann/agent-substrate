@@ -132,6 +132,19 @@ type Source struct {
 	// Tag is the tag every component image carries. Releases tag all
 	// components together, so one tag covers the set.
 	Tag string
+	// Overrides pins individual images to a reference of their own, keyed by
+	// ImageName. An entry is used exactly as written and is never looked up,
+	// so it has to carry its own digest.
+	//
+	// This covers two cases Repo and Tag cannot. A release does not publish
+	// every component -- the demo actors in particular -- so installing one
+	// otherwise means building the whole set from source. And a registry can
+	// be reachable under one name from here and another from the cluster, as
+	// OpenShift's internal registry is: images go in through a local tunnel
+	// and come out as image-registry.openshift-image-registry.svc:5000, a
+	// name that does not resolve outside the cluster, so the installer cannot
+	// pin the digest itself.
+	Overrides map[string]string
 }
 
 // IsPrebuilt reports whether images should be pulled rather than built.

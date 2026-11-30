@@ -19,6 +19,7 @@ every setting with its environment variable.
 | Flag | Notes |
 |---|---|
 | `--kind` | Kind overlays, the local registry, and host-architecture image builds. `ATE_INSTALL_KIND=true` when the flag is absent |
+| `--openshift` | Layer the `openshift` kustomize component over every control plane apply: container UIDs assigned by the namespace's SecurityContextConstraint rather than pinned to 65532, the `net.ipv4.ip_unprivileged_port_start` sysctl CRI-O needs before a non-root container can bind `:443`, object storage on the in-cluster rustfs instead of GCS, and atelet's kubelet credential provider flags and host mounts removed. It changes manifests only — the cluster-scoped prerequisites (SCCs, the node SELinux policy, rustfs) live under `openshift/` and are applied first. See [`docs/guides/openshift.md`](../../docs/guides/openshift.md). `ATE_INSTALL_OPENSHIFT=true` when the flag is absent |
 | `--atenet-dataplane envoy\|agentgateway` | atenet ingress and egress dataplane (default `envoy`) |
 | `--rollout-timeout DURATION` | Readiness timeout for workloads (default `60s`). It also governs the podcertificate-controller and CSI waits, which stay at their 120s default until it is passed |
 | `--podcert-workers-per-signer N` | Concurrent workers per podcertificate-controller signer |
@@ -39,9 +40,10 @@ every setting with its environment variable.
 | `--version` / `-v` | Print the version |
 | `--image-repo REPO` | Install pre-built images from `REPO` instead of building them with `ko` |
 | `--image-tag TAG` | The tag those images carry. Each of the two requires the other |
+| `--image-overrides NAME=REF,...` | Pin individual images outside `--image-repo`. Each reference is used exactly as written and is never looked up, so it has to carry its own digest. For a component no release publishes (the demo actors) or one in a registry this host cannot resolve under the name the cluster uses, such as `counter=image-registry.openshift-image-registry.svc:5000/ate-images/counter@sha256:…` |
 
-Both have an environment equivalent, read when the flag is absent:
-`ATE_IMAGE_REPO` and `ATE_IMAGE_TAG`.
+All three have an environment equivalent, read when the flag is absent:
+`ATE_IMAGE_REPO`, `ATE_IMAGE_TAG` and `ATE_IMAGE_OVERRIDES`.
 
 Kind deployments check that Docker is available and the resolved kubeconfig
 context exists before doing any install work. If the context is missing, the

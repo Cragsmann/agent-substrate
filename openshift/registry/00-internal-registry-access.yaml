@@ -1,0 +1,195 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Lets atelet pull actor images from OpenShift's internal registry.
+#
+# Actor images are not pulled by the kubelet. atelet pulls them itself, into
+# its own content-addressed cache, so the node's pull secrets and its
+# /etc/containers trust configuration do not apply -- atelet needs its own
+# answer to both halves of the problem, trust and authorization.
+---
+# Where images that no release publishes are pushed, the demo actors in
+# particular.
+#
+# The OpenShift convention is to push an image to the project that runs it,
+# because every project gets a system:image-pullers RoleBinding for its own
+# ServiceAccounts and nothing further is needed. That works for an image with
+# one consumer, and it is why nothing here grants pull access to ate-system's
+# own images. Two of Substrate's do not have one consumer:
+#
+#   - ateworker-gvisor is pulled by the kubelet in each WorkerPool's namespace,
+#     and those namespaces are created at runtime -- by `deploy demo`, by a
+#     user, by an e2e run. The image cannot be pushed to a namespace that does
+#     not exist yet, and a from-source install builds every image under one
+#     KO_DOCKER_REPO prefix in any case.
+#   - actor images are pulled by atelet, anonymously, so the puller binding
+#     they need is for system:unauthenticated. Putting them in the demo's own
+#     project would mean granting that in a project that also runs workloads,
+#     and `ate-setup delete demo counter` deletes the project -- taking the
+#     ImageStream with it and leaving the next deploy pulling a manifest that
+#     no longer exists.
+#
+# So: one project that holds images and runs nothing, which is what a
+# read-only grant to it can expose.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ate-images
+  annotations:
+    kubernetes.io/description: >-
+      Holds Agent Substrate images built locally rather than pulled from a
+      release: actor images for the bundled demos, and any component image
+      under test. Nothing runs here.
+---
+# Trust. The registry serves image-registry.openshift-image-registry.svc:5000
+# with a certificate from the cluster's service CA, which is in no public
+# bundle, so atelet fails the pull with "x509: certificate signed by unknown
+# authority". The service-ca operator fills this ConfigMap in from the
+# annotation; atelet reads it through SSL_CERT_DIR (see
+# manifests/ate-install/atelet.yaml), which adds to Go's default roots rather
+# than replacing them, so pulls from public registries keep working.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ate-registry-trust
+  namespace: ate-system
+  annotations:
+    service.beta.openshift.io/inject-cabundle: "true"
+---
+# Authorization. atelet pulls anonymously: it is given no credential provider
+# here, and the internal registry rejects an anonymous pull by default. This
+# grants the one role that fixes that -- read-only access to the images of one
+# namespace -- to unauthenticated requests.
+#
+# The grant is deliberately bounded. system:image-puller carries get on
+# imagestreams/layers and nothing else, the binding is a RoleBinding in
+# ate-images rather than a ClusterRoleBinding, the namespace holds only images
+# built from this repository's public source, and the registry is not reachable
+# from outside the cluster. No other namespace is exposed and nothing becomes
+# writable.
+#
+# The alternative is to teach atelet a credential provider that mints a
+# ServiceAccount token for the registry, which is the right fix for an install
+# holding images that are not already public. See docs/guides/openshift.md.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ate-images-anonymous-image-puller
+  namespace: ate-images
+  annotations:
+    kubernetes.io/description: >-
+      Allows atelet's anonymous image pulls to read locally built actor images
+      from the internal registry. Read-only, this namespace only.
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: system:unauthenticated
+---
+# The same grant for the kubelet's pulls, which is a different problem with the
+# same answer.
+#
+# Control plane images are pulled by the kubelet, not by atelet, and it
+# authenticates as the pod's ServiceAccount. A ServiceAccount may pull from the
+# internal registry in its own namespace only, so an image under test in
+# ate-images fails with "authentication required" -- the pull is authenticated
+# and then refused.
+#
+# This only matters for an image a release does not publish: a component built
+# from a working tree and installed with --image-overrides, as
+# docs/guides/openshift.md describes. An install that takes every component
+# from --image-repo never reaches the internal registry at all, and is
+# unaffected either way.
+#
+# Bounded the same way as the binding above: read-only, ate-images alone, and
+# subject to the ServiceAccounts of ate-system rather than to all of them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ate-images-system-image-puller
+  namespace: ate-images
+  annotations:
+    kubernetes.io/description: >-
+      Allows the kubelet to pull control plane images under test from the
+      internal registry on behalf of ate-system workloads. Read-only, this
+      namespace only.
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: system:serviceaccounts:ate-system
+---
+# The same grant for the podcertificate controller, which the installer deploys
+# into a namespace of its own rather than into ate-system. A from-source
+# install builds its image with the others and pushes it to ate-images, so
+# without this the install stops at
+#
+#   waiting for deployment/podcertificate-controller in
+#   podcertificate-controller-system: context deadline exceeded
+#
+# with the pod in ImagePullBackOff and "authentication required" on its events.
+# An install taking the controller from a release never needs it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ate-images-podcert-image-puller
+  namespace: ate-images
+  annotations:
+    kubernetes.io/description: >-
+      Allows the kubelet to pull the podcertificate controller image under test
+      from the internal registry. Read-only, this namespace only.
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: system:serviceaccounts:podcertificate-controller-system
+---
+# And for the worker pods of the counter demo, which the kubelet pulls in the
+# demo's namespace rather than in ate-system:
+#
+#   Failed to pull image ".../ate-images/ateworker-gvisor@sha256:...":
+#   authentication required
+#
+# Paired with the RoleBinding at the end of
+# openshift/scc/11-ateworker-gvisor-scc.yaml, which grants the same namespace's
+# ateworker ServiceAccount its SCC. Every further WorkerPool namespace needs
+# both, for the same reason and with the same two objects -- see
+# docs/guides/openshift.md. A node that has already cached the layer hides a
+# missing binding until something forces a re-pull.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: ate-images-counter-image-puller
+  namespace: ate-images
+  annotations:
+    kubernetes.io/description: >-
+      Allows the kubelet to pull the worker image under test from the internal
+      registry on behalf of the counter demo. Read-only, this namespace only.
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+- apiGroup: rbac.authorization.k8s.io
+  kind: Group
+  name: system:serviceaccounts:ate-demo-counter

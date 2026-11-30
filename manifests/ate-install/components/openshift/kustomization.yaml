@@ -1,0 +1,395 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Everything the control plane manifests have to change to run on OpenShift.
+# Selected by cmd/ate-setup under --openshift, which layers this component over
+# every control plane apply.
+#
+# OpenShift differs from the GKE the base manifests target in three ways, and
+# each patch below belongs to one of them:
+#
+#   Admission.  Every pod is matched against a SecurityContextConstraint. The
+#       account that owns a workload gets `restricted-v2` unless something
+#       grants it more, and `restricted-v2` rejects a pod that names a UID of
+#       its own: the UID has to come from the namespace's assigned range. The
+#       base manifests pin 65532 on the two data plane components, so those
+#       pins are dropped here and the range decides. The components that
+#       genuinely cannot run that way -- atelet, the gVisor workers and the
+#       database -- have SCCs of their own under openshift/scc.
+#
+#   Unprivileged ports.  CRI-O leaves net.ipv4.ip_unprivileged_port_start at
+#       1024, where the kubelets the base manifests were written against set
+#       it to 0. A non-root container that binds :443 therefore needs the
+#       sysctl lowered; see the ate-api-server patch for why that is preferred
+#       over CAP_NET_BIND_SERVICE.
+#
+#   No GKE.  There is no Workload Identity, no GCS, and no kubelet credential
+#       provider plugin on the node, so object storage points at the rustfs
+#       deployment in openshift/objectstore and atelet's credential provider
+#       flags come off.
+#
+# Name-regex targets rather than one patch per workload, following
+# ../cordon-system-infra-components: the install applies these workloads
+# through several streams (the base bundle, a lone ate-api-server redeploy, the
+# egress variants, the postgres file), and kustomize leaves a stream alone when
+# nothing in it matches, so the same component fits every path.
+#
+# This must be composed before ../e2e, which appends to atelet's args by index,
+# and before ../fake-data-plane, which removes them; see
+# cmd/ate-setup/internal/steps/overlay.go.
+
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+patches:
+  # ---------------------------------------------------------------------
+  # atelet
+  # ---------------------------------------------------------------------
+  - target:
+      group: apps
+      version: v1
+      kind: DaemonSet
+      name: atelet
+      namespace: ate-system
+    patch: |-
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: overridden-by-target
+      spec:
+        template:
+          spec:
+            # Snapshots and sandbox assets live in the rustfs deployment from
+            # openshift/objectstore rather than in GCS, so atelet's node plugin
+            # talks S3 to it. Path-style addressing because rustfs is reached
+            # by Service name, which no bucket can be a subdomain of. The
+            # credentials are the same Secret rustfs itself reads, so there is
+            # one place to rotate them.
+            initContainers:
+            - name: objectstore-plugin
+              env:
+              - name: ATE_STORAGE_BACKEND
+                value: s3
+              - name: AWS_REGION
+                value: us-east-1
+              - name: AWS_ENDPOINT_URL
+                value: http://rustfs.ate-system.svc:9000
+              - name: AWS_S3_USE_PATH_STYLE
+                value: "true"
+              - name: AWS_ACCESS_KEY_ID
+                valueFrom:
+                  secretKeyRef:
+                    name: rustfs-credentials
+                    key: RUSTFS_ACCESS_KEY
+              - name: AWS_SECRET_ACCESS_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: rustfs-credentials
+                    key: RUSTFS_SECRET_KEY
+            containers:
+            - name: atelet
+              # Extra certificate authorities for actor image pulls. Go still
+              # reads its usual bundle -- SSL_CERT_DIR adds directories, it
+              # does not replace the file SSL_CERT_FILE would -- so naming
+              # /etc/ssl/certs here changes nothing by itself.
+              #
+              # The directory below holds the cluster's service CA, which
+              # signs image-registry.openshift-image-registry.svc:5000. Without
+              # it a pull of a locally built actor image fails with "x509:
+              # certificate signed by unknown authority". atelet pulls actor
+              # images itself, so the node's own trust configuration does not
+              # cover this. See openshift/registry/00-internal-registry-access.yaml.
+              env:
+              - name: SSL_CERT_DIR
+                value: /etc/ssl/certs:/etc/ate/registry-trust
+              volumeMounts:
+              - name: registry-trust
+                mountPath: /etc/ate/registry-trust
+                readOnly: true
+              # The two flags removed below leave these pointing nowhere. They
+              # are hostPaths with DirectoryOrCreate and FileOrCreate, so
+              # keeping them would have the kubelet fabricate an empty
+              # /home/kubernetes/bin and an empty
+              # /etc/srv/kubernetes/cri_auth_config.yaml on an RHCOS node.
+              # volumeMounts merges on mountPath; volumes merges on name.
+              - mountPath: /run/image-credential-provider/bin
+                $patch: delete
+              - mountPath: /run/image-credential-provider/config.yaml
+                $patch: delete
+            volumes:
+            - name: image-credential-provider-bin
+              $patch: delete
+            - name: image-credential-provider-config
+              $patch: delete
+            # Filled in by the service-ca operator; see
+            # openshift/registry/00-internal-registry-access.yaml. Optional, so
+            # a cluster that has not applied that file starts atelet with an
+            # empty directory rather than a pod stuck on a missing ConfigMap.
+            - name: registry-trust
+              configMap:
+                name: ate-registry-trust
+                optional: true
+
+  # The kubelet credential provider flags themselves. OpenShift nodes ship no
+  # plugin for atelet to call, and a node that is not GKE has nothing at the
+  # paths the base manifest names.
+  #
+  # JSON6902 rather than a strategic merge patch: args is an atomic list, so a
+  # merge patch would have to restate every other flag and would silently drop
+  # any the base manifest gains later. The `test` operations make the removal
+  # self-checking -- reorder or rename these flags upstream and the install
+  # fails here instead of deleting the wrong argument.
+  - target:
+      group: apps
+      version: v1
+      kind: DaemonSet
+      name: atelet
+      namespace: ate-system
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/0/name
+        value: atelet
+      - op: test
+        path: /spec/template/spec/containers/0/args/0
+        value: --image-credential-provider-config=/run/image-credential-provider/config.yaml
+      - op: remove
+        path: /spec/template/spec/containers/0/args/0
+      - op: test
+        path: /spec/template/spec/containers/0/args/0
+        value: --image-credential-provider-bin-dir=/run/image-credential-provider/bin
+      - op: remove
+        path: /spec/template/spec/containers/0/args/0
+
+  # ---------------------------------------------------------------------
+  # ate-api-server
+  # ---------------------------------------------------------------------
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: ate-api-server
+      namespace: ate-system
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: overridden-by-target
+      spec:
+        template:
+          spec:
+            # ate-api-server serves mTLS on :443 as a non-root user. CRI-O
+            # leaves net.ipv4.ip_unprivileged_port_start at 1024, so without
+            # this it crash-loops on "listen tcp :443: bind: permission
+            # denied".
+            #
+            # The sysctl is the narrower of the two fixes, and it is why
+            # NET_BIND_SERVICE is dropped just below. The capability permits
+            # binding every port under 1024; the sysctl moves the boundary to
+            # 443 and nothing lower. It is namespaced to this pod's network
+            # namespace, and it is on the kubelet's safe list, so no node
+            # configuration and no SCC allowance is needed -- `restricted-v2`
+            # admits the pod as it stands.
+            securityContext:
+              sysctls:
+              - name: net.ipv4.ip_unprivileged_port_start
+                value: "443"
+            containers:
+            - name: ate-api-server
+              securityContext:
+                capabilities:
+                  add: []
+            # The control plugin deletes and copies external snapshots, so it
+            # has to agree with atelet's node plugin about where they live.
+            initContainers:
+            - name: objectstore-plugin
+              env:
+              - name: ATE_STORAGE_BACKEND
+                value: s3
+              - name: AWS_REGION
+                value: us-east-1
+              - name: AWS_ENDPOINT_URL
+                value: http://rustfs.ate-system.svc:9000
+              - name: AWS_S3_USE_PATH_STYLE
+                value: "true"
+              - name: AWS_ACCESS_KEY_ID
+                valueFrom:
+                  secretKeyRef:
+                    name: rustfs-credentials
+                    key: RUSTFS_ACCESS_KEY
+              - name: AWS_SECRET_ACCESS_KEY
+                valueFrom:
+                  secretKeyRef:
+                    name: rustfs-credentials
+                    key: RUSTFS_SECRET_KEY
+
+  # ---------------------------------------------------------------------
+  # atenet-egress
+  # ---------------------------------------------------------------------
+  #
+  # Dropping the explicit 65532 is most of the patch. `restricted-v2` rejects a
+  # pod that names a UID of its own and assigns one from the namespace's range
+  # instead. What the base manifest needs is not UID 65532 in particular but
+  # that sdsmint and envoy share one, because sdsmint creates the SDS socket
+  # mode 0600 -- and the SCC writes its UID to the pod's securityContext, so
+  # every container in the pod still gets the same one. fsGroup goes the same
+  # way, assigned rather than pinned.
+  #
+  # The base manifest already carries the unprivileged-port sysctl here, set to
+  # 0. It is narrowed to 443, the lowest port anything in the pod listens on
+  # (the others are 15090, 50051, 9090, 9091, and Envoy's admin interface on
+  # localhost:15000), so the setting matches ate-api-server's and the pod can
+  # no longer bind the rest of the privileged range.
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: atenet-egress
+      namespace: ate-system
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: overridden-by-target
+      spec:
+        template:
+          spec:
+            securityContext:
+              runAsUser: null
+              runAsGroup: null
+              fsGroup: null
+              sysctls:
+              - name: net.ipv4.ip_unprivileged_port_start
+                value: "443"
+            containers:
+            - name: envoy
+              securityContext:
+                runAsUser: null
+
+  # ---------------------------------------------------------------------
+  # atenet-router
+  # ---------------------------------------------------------------------
+  #
+  # Its Envoy sidecar pins 65532 for the same reason the egress one does -- the
+  # image sets no USER, so runAsNonRoot has no numeric UID to check against.
+  # The SCC supplies one here, so runAsNonRoot is still satisfied.
+  #
+  # JSON6902 rather than a strategic merge patch, unlike every other
+  # securityContext patch here, because envoy is the *second* container of this
+  # Deployment: a merge patch naming it moves it to the front of the list, and
+  # cmd/ate-setup then appends --ingress-allowed-spiffe-ids to
+  # containers[0] after asserting its name is atenet-router
+  # (appendContainerArgs in cmd/ate-setup/internal/steps/overlay.go), which
+  # fails the install. Patching by index leaves the order alone; the `test`
+  # keeps it honest if a container is ever inserted ahead of envoy.
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: atenet-router
+      namespace: ate-system
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/1/name
+        value: envoy
+      - op: remove
+        path: /spec/template/spec/containers/1/securityContext/runAsUser
+
+  # ---------------------------------------------------------------------
+  # k8s-credential-provider
+  # ---------------------------------------------------------------------
+  #
+  # Deployed on its own by cmd/ate-setup when --credential-provider names
+  # k8s.io, from manifests/egress-credential-injection, which is why it is
+  # patched here rather than through the base bundle. Same reason as the two
+  # data plane components: the pinned 65532 is not something the process needs,
+  # and `restricted-v2` rejects it outright --
+  #
+  #   .containers[0].runAsUser: Invalid value: 65532: must be in the ranges:
+  #   [1000760000, 1000769999]
+  #
+  # runAsNonRoot stays, and the UID the SCC assigns satisfies it. The container
+  # runs read-only-rootfs with every capability dropped either way.
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: k8s-credential-provider
+      namespace: ate-system
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: overridden-by-target
+      spec:
+        template:
+          spec:
+            securityContext:
+              runAsUser: null
+              runAsGroup: null
+
+  # ---------------------------------------------------------------------
+  # atenet-router-envoy PodMonitoring
+  # ---------------------------------------------------------------------
+  #
+  # monitoring.googleapis.com/v1 is Google Managed Prometheus, and its CRD only
+  # exists on GKE. Leaving the object in the stream fails the install before
+  # anything is applied -- cmd/ate-setup resolves every object's kind against
+  # the cluster first:
+  #
+  #   Error: while resolving monitoring.googleapis.com/v1, Kind=PodMonitoring:
+  #   no matches for kind "PodMonitoring" in version "monitoring.googleapis.com/v1"
+  #
+  # Only the scrape configuration goes away. The envoy-metrics listener it
+  # pointed at (port 9902 on atenet-router) is part of atenet-router.yaml and
+  # stays, so an OpenShift install that wants the same histogram can apply the
+  # prometheus-operator equivalent in openshift/monitoring/.
+  - target:
+      group: monitoring.googleapis.com
+      version: v1
+      kind: PodMonitoring
+      name: atenet-router-envoy
+      namespace: ate-system
+    patch: |-
+      $patch: delete
+      apiVersion: monitoring.googleapis.com/v1
+      kind: PodMonitoring
+      metadata:
+        name: atenet-router-envoy
+        namespace: ate-system
+
+  # ---------------------------------------------------------------------
+  # postgres
+  # ---------------------------------------------------------------------
+  #
+  # The database is the one control plane component that cannot run under an
+  # arbitrary UID: the upstream image's entrypoint starts as root and
+  # gosu-drops to 70, and initdb's getpwuid() fails for a UID with no passwd
+  # entry. Naming an account of its own is what lets openshift/scc/12-postgres-scc.yaml
+  # grant that to the database alone instead of to every workload in
+  # ate-system. The account is created by openshift/scc/00-namespace-sa.yaml.
+  - target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: postgres
+      namespace: ate-system
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: overridden-by-target
+      spec:
+        template:
+          spec:
+            serviceAccountName: substrate-postgres

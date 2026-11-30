@@ -44,6 +44,21 @@ spec:
   sandboxClasses:
   - name: gvisor
   template:
+    # Opt the worker pods into a read-write cgroup v2 hierarchy.
+    #
+    # internal/ateworker/cgroup delegates a sub-tree of the pod's own cgroup to
+    # each actor, which means creating a leaf under /sys/fs/cgroup. CRI-O mounts
+    # that path read-only by default, so the worker falls back to
+    # mount(MS_REMOUNT|MS_BIND); asking CRI-O to mount it read-write in the
+    # first place removes the remount instead of having to permit it.
+    #
+    # The annotation both activates and is the single setting of a CRI-O
+    # workload table installed by
+    # openshift/node/99-master-ate-cgroup-delegation.yaml. It is inert on a
+    # node without that table and on runtimes other than CRI-O, so it costs
+    # nothing on kind or GKE.
+    annotations:
+      cgroup2-mount-hierarchy-rw.crio.io: "true"
     # Per-worker resources: these size the worker POD and advertise its
     # scheduling capacity (the per-actor ceiling). The sandbox itself is sized by
     # the ActorTemplate's resources in counter-template.yaml.tmpl, not by these

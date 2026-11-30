@@ -215,6 +215,7 @@ func buildConfig(root string, env map[string]string, r *Resolved) (*Config, erro
 	cfg := &Config{
 		Root:              root,
 		Kind:              r.Bool("kindCluster.enabled"),
+		OpenShift:         r.Bool("openShift.enabled"),
 		Namespace:         r.String("namespace"),
 		Kubeconfig:        kubeconfig,
 		Context:           r.String("context"),
@@ -235,8 +236,9 @@ func buildConfig(root string, env map[string]string, r *Resolved) (*Config, erro
 		ActorJWTIssuer:     actorJWTIssuer,
 		DockerBuildFlags:   strings.Fields(r.String("docker.buildFlags")),
 		Images: images.Source{
-			Repo: strings.TrimSuffix(r.String("images.repo"), "/"),
-			Tag:  r.String("images.tag"),
+			Repo:      strings.TrimSuffix(r.String("images.repo"), "/"),
+			Tag:       r.String("images.tag"),
+			Overrides: splitPairs(r.String("images.overrides")),
 		},
 		Router:               r.String("atenet.dataplane"),
 		PostgresSchema:       r.String("ateapi.postgres.schema"),
@@ -291,6 +293,24 @@ func buildConfig(root string, env map[string]string, r *Resolved) (*Config, erro
 
 // splitList splits a comma-separated value, dropping empty items, so an empty
 // value is no items rather than one empty one.
+// splitPairs reads a comma-separated NAME=VALUE list. An item without "=" is
+// dropped rather than rejected: the only caller is an optional override list,
+// and a silently ignored entry surfaces as the lookup it was meant to replace.
+func splitPairs(raw string) map[string]string {
+	var out map[string]string
+	for _, item := range splitList(raw) {
+		name, value, ok := strings.Cut(item, "=")
+		if name = strings.TrimSpace(name); !ok || name == "" || value == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string)
+		}
+		out[name] = strings.TrimSpace(value)
+	}
+	return out
+}
+
 func splitList(raw string) []string {
 	var out []string
 	for _, item := range strings.Split(raw, ",") {

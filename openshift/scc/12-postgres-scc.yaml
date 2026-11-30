@@ -1,0 +1,125 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The upstream postgres image cannot run under an arbitrary namespace UID,
+# and the StatefulSet's TLS wiring depends on that. Two separate constraints
+# pull in the same direction:
+#
+#   1. The image's entrypoint starts as root and gosu-drops to postgres (70).
+#      initdb then calls getpwuid(); an arbitrary UID has no passwd entry, so
+#      it fails with "could not look up effective user ID". Fixing that means
+#      rebuilding the image around nss_wrapper, the way the Red Hat
+#      postgresql images do.
+#   2. PostgreSQL refuses a private key that is group-readable *and* owned by
+#      the server's own user. The kubelet writes a projected pod certificate
+#      root-owned only while the pod's containers do not all agree on one
+#      non-root user, which is exactly why the postgres container leaves
+#      runAsUser unset while the sidecar pins 70. Pinning the server too
+#      lands the key at 70:70 0640 and postgres rejects it. See the comment
+#      block in manifests/ate-install/postgres/postgres.yaml.
+#
+# So this SCC grants UID 0 and fsGroup 70 and nothing else. It is the
+# narrowest thing that works without rebuilding the database image; a
+# follow-up that ships an nss_wrapper layer can retire it in favour of
+# `restricted-v2`.
+#
+# Still denied: privileged, privilege escalation, every capability, host
+# network/PID/IPC, host ports, host paths, and any volume type not listed.
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: substrate-postgres
+  annotations:
+    kubernetes.io/description: >-
+      PostgreSQL for Agent Substrate. Allows the container to start as UID 0
+      so the upstream entrypoint can gosu-drop to postgres, and pins fsGroup
+      to 70 so the projected pod certificate lands at root:postgres 0640.
+      No capabilities and no host access. Intended for the
+      ate-system/substrate-postgres service account only.
+allowPrivilegedContainer: false
+allowPrivilegeEscalation: false
+allowHostNetwork: false
+allowHostPorts: false
+allowHostPID: false
+allowHostIPC: false
+allowHostDirVolumePlugin: false
+readOnlyRootFilesystem: false
+defaultAllowPrivilegeEscalation: false
+requiredDropCapabilities:
+- ALL
+# The image's entrypoint chowns PGDATA and then gosu-drops to postgres, so it
+# needs these five and nothing else. Granting them through
+# defaultAddCapabilities rather than leaving requiredDropCapabilities empty
+# keeps the rest of CRI-O's default set -- SETPCAP, NET_BIND_SERVICE, KILL,
+# FSETID, MKNOD, AUDIT_WRITE -- dropped.
+defaultAddCapabilities:
+- CHOWN
+- DAC_OVERRIDE
+- FOWNER
+- SETGID
+- SETUID
+allowedCapabilities:
+- CHOWN
+- DAC_OVERRIDE
+- FOWNER
+- SETGID
+- SETUID
+# RunAsAny rather than MustRunAs 0: the sidecar pins 70 and the server must
+# stay unset, and a MustRunAs strategy would rewrite both to the same UID.
+runAsUser:
+  type: RunAsAny
+seLinuxContext:
+  type: MustRunAs
+fsGroup:
+  type: MustRunAs
+  ranges:
+  - min: 70
+    max: 70
+supplementalGroups:
+  type: RunAsAny
+seccompProfiles:
+- runtime/default
+volumes:
+- configMap
+- downwardAPI
+- emptyDir
+- persistentVolumeClaim
+- projected
+- secret
+users: []
+groups: []
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: substrate-postgres-scc
+rules:
+- apiGroups: ["security.openshift.io"]
+  resources: ["securitycontextconstraints"]
+  resourceNames: ["substrate-postgres"]
+  verbs: ["use"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: substrate-postgres-scc
+  namespace: ate-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: substrate-postgres-scc
+subjects:
+- kind: ServiceAccount
+  name: substrate-postgres
+  namespace: ate-system

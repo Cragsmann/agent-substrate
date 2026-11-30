@@ -1,0 +1,272 @@
+; Copyright 2026 The Agent Substrate Authors
+;
+; Licensed under the Apache License, Version 2.0 (the "License");
+; you may not use this file except in compliance with the License.
+; You may obtain a copy of the License at
+;
+;     http://www.apache.org/licenses/LICENSE-2.0
+;
+; Unless required by applicable law or agreed to in writing, software
+; distributed under the License is distributed on an "AS IS" BASIS,
+; WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+; See the License for the specific language governing permissions and
+; limitations under the License.
+
+; SELinux domains for Agent Substrate on OpenShift: ate_atelet.process for the
+; node daemon and ate_worker.process for the gVisor worker pods.
+;
+; Both are composed from the udica templates container-selinux ships in
+; /usr/share/udica/templates, which is the supported way to derive a container
+; domain: `container` makes the type a domain CRI-O can transition into and
+; that MCS constrains, and `net_container` puts it in sandbox_net_domain so the
+; domain keeps the network access container_t has. Both templates must be
+; installed alongside this module -- see 99-master-ate-selinux-policy.yaml.
+;
+; Nothing else on the node can reach either domain: an SCC is the only way for
+; a pod to ask for a process type, and the two SCCs that name these are bound
+; to the atelet and ateworker ServiceAccounts alone.
+;
+; They live in one module because each one's rules name the other's type, and
+; CIL will not resolve a type across module boundaries.
+
+; ---------------------------------------------------------------------------
+; atelet: the per-node daemon
+; ---------------------------------------------------------------------------
+;
+; atelet is an ordinary container and container_t covers almost everything it
+; does. It gets a domain of its own for two reasons, neither of which is about
+; what atelet itself may do:
+;
+;   - It has to register with the kubelet's device-plugin socket, and
+;     connectto is checked against the listening process -- kubelet_t. No
+;     label on the socket file and no capability grants it; the only way is an
+;     allow rule naming kubelet_t as the target. Written from container_t that
+;     rule would let *every* container on the node open a connection to the
+;     kubelet, on every node the policy is loaded on, and MCS would not narrow
+;     it because kubelet_t runs at s0 and every container's level dominates
+;     s0. Written from a domain only atelet can hold, it reaches atelet.
+;
+;   - The worker domain below has to be reachable from atelet and no one else.
+;     While atelet was container_t that rule had to name container_t as its
+;     source, with MCS as the only thing keeping the rest of the node's
+;     containers out of it. Naming a dedicated type closes that gap in the
+;     type system instead of relying on the category pair.
+(block ate_atelet
+  (blockinherit container)
+  (blockinherit net_container)
+
+  ; Registering the host devices atelet advertises (currently /dev/kvm, for
+  ; the microVM sandbox class) as kubelet extended resources, so that a worker
+  ; can be granted one device instead of running privileged. atelet dials
+  ; /var/lib/kubelet/device-plugins/kubelet.sock; without this it retries
+  ; every five seconds forever:
+  ;
+  ;   avc: denied { connectto } for comm="atelet"
+  ;     path="/var/lib/kubelet/device-plugins/kubelet.sock"
+  ;     scontext=...:ate_atelet.process:s0:c700,c701
+  ;     tcontext=...:kubelet_t:s0 tclass=unix_stream_socket
+  ;
+  ;   Device plugin stopped resource=ate.dev/kvm err=... connect: permission
+  ;   denied
+  ;
+  ; This is the one rule in the module that reaches outside the containers'
+  ; own world, which is why atelet has a type at all. It permits opening a
+  ; connection to the kubelet; it grants nothing over the kubelet's files, its
+  ; processes, or any other node service.
+  (allow process kubelet_t (unix_stream_socket (connectto)))
+
+  ; The kubelet connecting back: a device plugin registers by handing the
+  ; kubelet the path of a socket of its own in the same directory, which the
+  ; kubelet then dials for the device list.
+  (allow kubelet_t process (unix_stream_socket (connectto)))
+
+  ; atelet drives each worker over a Unix socket the worker listens on in its
+  ; state directory, /var/lib/ate/workers/<pod-uid>/worker.sock. connectto is
+  ; checked against the listening process, and container-selinux only grants
+  ; it between a container and itself:
+  ;
+  ;   allow container_domain self:unix_stream_socket create_stream_socket_perms;
+  ;
+  ; so giving the worker a type of its own breaks the link, and atelet cannot
+  ; start a single actor:
+  ;
+  ;   avc: denied { connectto } for comm="atelet"
+  ;     path="/var/lib/ate/workers/.../worker.sock"
+  ;     tcontext=...:ate_worker.process:s0:c700,c701 tclass=unix_stream_socket
+  ;
+  ;   worker RunWorkload: the worker is unavailable: ... dial unix
+  ;   /var/lib/ate/workers/<uid>/worker.sock: connect: permission denied
+  (allow process ate_worker.process (unix_stream_socket (connectto)))
+)
+
+; ---------------------------------------------------------------------------
+; ateworker: the gVisor sandbox pods
+; ---------------------------------------------------------------------------
+;
+; The worker runs runsc, and runsc is itself a sandbox runtime -- it builds the
+; mount namespace its sentry lives in, out of a tmpfs it mounts, a procfs it
+; mounts into that, and a chroot it then seals read-only. container_t, the type
+; every container on the node would otherwise get, is written for workloads
+; that do not do that, so the sentry dies before the actor's first instruction:
+;
+;   avc: denied { remount } ... tcontext=...:tmpfs_t   tclass=filesystem
+;   avc: denied { mount }   ... tcontext=...:proc_t    tclass=filesystem
+;
+; Adding the permissions to container_t would hand them to every container on
+; the node, which is why this declares a type of its own instead and grants
+; only what the AVCs name.
+(block ate_worker
+  (blockinherit container)
+  (blockinherit net_container)
+
+  ; ---------------------------------------------------------------------
+  ; The sandbox chroot: a tmpfs of the worker's own
+  ; ---------------------------------------------------------------------
+  ;
+  ; runsc mounts a tmpfs, lays the sentry's chroot out inside it, copies in
+  ; what the sentry must still be able to execute after the chroot is sealed,
+  ; and remounts the whole thing read-only. Everything it creates there would
+  ; take tmpfs_t, the label a tmpfs gives its files by default, and tmpfs_t is
+  ; shared with every other tmpfs on the node -- so granting the worker
+  ; create, write, execute and mounton on tmpfs_t would be granting them far
+  ; past the chroot it actually builds.
+  ;
+  ; container-selinux solves this for the container runtimes themselves, and
+  ; this does the same thing one level down: declare a private file type and
+  ; a transition onto it, so the worker's tmpfs content is labelled
+  ; ate_worker.tmpfs the moment it is created and the manage rules below
+  ; reach that and nothing else. The one permission left on tmpfs_t proper is
+  ; what it takes to create the top-level entries; the transition relabels
+  ; them on the way in, and content nested below them inherits the new type
+  ; from its parent directory without needing a rule of its own.
+  (type tmpfs)
+  (typeattributeset file_type (tmpfs))
+  (typeattributeset tmpfsfile (tmpfs))
+  (allow tmpfs tmpfs_t (filesystem (associate)))
+  (typetransition process tmpfs_t dir tmpfs)
+  (typetransition process tmpfs_t file tmpfs)
+  (typetransition process tmpfs_t lnk_file tmpfs)
+  (typetransition process tmpfs_t sock_file tmpfs)
+  (typetransition process tmpfs_t fifo_file tmpfs)
+  (typetransition process tmpfs_t chr_file tmpfs)
+  (typetransition process tmpfs_t blk_file tmpfs)
+
+  ; The root directory of that tmpfs. mounton is how the procfs below, and the
+  ; chroot's own read-only remount, are attached.
+  (allow process tmpfs_t (dir (add_name getattr mounton open read remove_name search setattr write)))
+
+  ; The chroot's contents. execute and map are for the binary runsc leaves
+  ; inside the chroot for the sentry to re-exec; this is the same
+  ; write-then-execute any container does within its own rootfs, confined here
+  ; to a type only the worker ever holds.
+  (allow process tmpfs (dir (add_name create getattr mounton open read remove_name rmdir search setattr write)))
+  (allow process tmpfs (file (append create execute getattr ioctl link lock map open read rename setattr unlink write)))
+  (allow process tmpfs (lnk_file (create getattr read rename unlink)))
+  (allow process tmpfs (sock_file (append create getattr open read setattr unlink write)))
+  (allow process tmpfs (fifo_file (append create getattr open read setattr unlink write)))
+
+  ; Sealing the chroot read-only once it is populated. Denying this does not
+  ; make the node safer -- it only stops gVisor from tightening the sandbox it
+  ; is building, and runsc treats the failure as fatal:
+  ;
+  ;   FATAL ERROR: error setting up chroot: error remounting chroot in
+  ;   read-only: mount("", "/proc/self/fd/14", "", 0x1021, "") failed
+  (allow process tmpfs_t (filesystem (remount)))
+
+  ; ---------------------------------------------------------------------
+  ; procfs
+  ; ---------------------------------------------------------------------
+  ;
+  ; mount: into the chroot runsc mounts a fresh procfs, so the sentry sees
+  ; only its own processes. It falls back to a recursive bind of the host
+  ; procfs when this is denied, which is strictly more exposure than the fresh
+  ; mount.
+  ;
+  ; remount: setting up the sandbox's network means setting sysctls inside the
+  ; sandbox's network namespace, and the /proc/sys CRI-O gives a container is
+  ; read-only. The worker enters the netns and remounts it writable there, so
+  ; what it is making writable is the namespace's own view, not the node's:
+  ;
+  ;   while setting up the sandbox network: while executing function in target
+  ;   netns: while remounting /proc/sys read-write: permission denied
+  (allow process proc_t (filesystem (mount remount)))
+
+  ; ---------------------------------------------------------------------
+  ; Detaching the old root
+  ; ---------------------------------------------------------------------
+  ;
+  ; Once the sentry has pivoted into its chroot it unmounts what it pivoted
+  ; out of -- the worker's own rootfs (container_file_t) and the procfs it had
+  ; mounted for itself -- so the sandbox cannot reach back into either. These
+  ; are the rules here that no failure message points at: container-selinux
+  ; carries
+  ;
+  ;   dontaudit container_domain ...:filesystem unmount;
+  ;
+  ; so the denial is silently dropped, and all the sentry reports upstream is
+  ;
+  ;   FATAL ERROR: starting container: setting up network: ... the sandbox
+  ;   exited before the container started (see the sandbox logs)
+  ;
+  ; It only becomes visible with `semodule -DB`. Like the chroot remount, the
+  ; operation exists to shrink what the sandbox can see, and it affects only
+  ; the worker's own mount namespace -- the node's mounts are untouched.
+  (allow process container_file_t (filesystem (unmount)))
+  (allow process proc_t (filesystem (unmount)))
+
+  ; ---------------------------------------------------------------------
+  ; cgroup delegation
+  ; ---------------------------------------------------------------------
+  ;
+  ; internal/ateworker/cgroup gives each actor a cgroup of its own under a
+  ; leaf the worker creates in its own cgroup namespace, so an actor's limits
+  ; and accounting are the kernel's job rather than the sentry's. The worker
+  ; is in a private cgroup namespace -- it refuses to start otherwise -- so
+  ; /sys/fs/cgroup here is the pod's own subtree, not the node's hierarchy.
+  ;
+  ; Every file under a cgroupfs is cgroup_t, the same type the node's own
+  ; hierarchy carries, and there is no transition to give the pod's subtree a
+  ; type of its own the way the tmpfs above gets one: the kernel labels
+  ; cgroupfs from its filesystem context, not from the creating process. What
+  ; keeps this from reaching the node's cgroups is the namespace, not the
+  ; label.
+  ;
+  ; container-selinux has a boolean for exactly this, container_manage_cgroup,
+  ; and the lab build used it. It is not used here: setsebool is node-wide and
+  ; would hand the same access to every container_t process on the machine.
+  ; These rules are the same access, confined to the one domain only the
+  ; ateworker service account can be given. Without them the worker exits
+  ; before the first actor:
+  ;
+  ;   avc: denied { write } for comm="ateworker-gviso"
+  ;     name="crio-....scope" dev="cgroup2"
+  ;     scontext=...:ate_worker.process:s0:c700,c701
+  ;     tcontext=...:cgroup_t:s0 tclass=dir
+  ;
+  ;   Error while executing: while setting up cgroup delegation: while
+  ;   remounting "/sys/fs/cgroup" read-write: permission denied
+  ;
+  ; (the remount in that message is the fallback the worker tries after the
+  ; mkdir fails; CRI-O already mounts the hierarchy read-write here, see
+  ; openshift/node/99-master-ate-cgroup-delegation.yaml, so with these rules
+  ; the mkdir succeeds and the fallback is never reached.)
+  ;
+  ; The permissions are the ones a full actor lifecycle produced with the
+  ; domain made permissive and dontaudit disabled -- creating the worker leaf
+  ; and a cgroup per actor, writing cgroup.procs and cgroup.subtree_control,
+  ; and removing each actor's cgroup again on teardown. Reading and searching
+  ; are not here because container-selinux already grants container_domain
+  ; those.
+  (allow process cgroup_t (dir (add_name create remove_name rmdir write)))
+  (allow process cgroup_t (file (create write)))
+
+  ; The other half of the atelet conversation: the worker calls back into
+  ; atelet over two Unix sockets atelet listens on in /var/lib/ate --
+  ; worker-support.sock, where it acquires the epoch it needs before it can
+  ; register, and atelet-otlp.sock, where it ships its metrics. Without this
+  ; the worker never becomes Ready and restarts:
+  ;
+  ;   Could not acquire a worker epoch; will retry ... dial unix
+  ;   /var/lib/ate/worker-support.sock: connect: permission denied
+  (allow process ate_atelet.process (unix_stream_socket (connectto)))
+)

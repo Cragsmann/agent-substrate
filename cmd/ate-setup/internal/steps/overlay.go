@@ -53,12 +53,22 @@ const fakeDataPlaneComponent = installDir + "/components/fake-data-plane"
 
 const agentgatewayStaticMTLSComponent = installDir + "/components/agentgateway-static-mtls"
 
+// openShiftComponent is the kustomize component that adapts the control plane
+// manifests to an OpenShift cluster, layered over every apply under
+// --openshift.
+const openShiftComponent = installDir + "/components/openshift"
+
 // components lists the kustomize components every control plane apply is
 // composed with. Each patch targets its workloads by name, and kustomize leaves
 // a stream alone when nothing in it matches, so composing a manifest that
 // carries none of them is harmless.
 func (e *Env) components() []string {
 	var components []string
+	// openshift comes first: it removes two of atelet's args by index, which
+	// only holds against the base manifest's own list.
+	if e.Cfg.OpenShift {
+		components = append(components, e.Cfg.Path(openShiftComponent))
+	}
 	// e2e must come before fake-data-plane: e2e appends to atelet's args,
 	// and fake-data-plane removes args entirely.
 	if e.Cfg.E2ETuning {

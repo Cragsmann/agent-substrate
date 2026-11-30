@@ -83,6 +83,13 @@ var Registry = []Setting{
 		Usage: "Name of the Kind cluster to target",
 	},
 	{
+		Key: "openShift.enabled", Env: "ATE_INSTALL_OPENSHIFT", Flag: "openshift", Kind: KindBool, Default: "false",
+		Usage: "Target an OpenShift cluster: layer the openshift component over every control plane " +
+			"apply (UIDs assigned by SCC rather than pinned, the unprivileged-port sysctl CRI-O needs, " +
+			"and object storage on the in-cluster rustfs instead of GCS). Expects the cluster-scoped " +
+			"prerequisites under openshift/ to be applied first; see docs/guides/openshift.md",
+	},
+	{
 		Key: "namespace", Env: "ATE_NAMESPACE", Flag: "namespace", Kind: KindString,
 		Default: installdefaults.SystemNamespace,
 		Usage:   "Namespace the control plane is installed into",
@@ -143,6 +150,13 @@ var Registry = []Setting{
 	{
 		Key: "images.tag", Env: "ATE_IMAGE_TAG", Flag: "image-tag", Kind: KindString,
 		Usage: "Tag the pre-built images carry (required with --image-repo)",
+	},
+	{
+		Key: "images.overrides", Env: "ATE_IMAGE_OVERRIDES", Flag: "image-overrides", Kind: KindString,
+		Usage: "Comma-separated NAME=REFERENCE pairs pinning individual images outside --image-repo, " +
+			"for a component the repository lacks or one in a registry this host cannot resolve. " +
+			"Each reference is used as written and must carry a digest, e.g. " +
+			"counter=image-registry.openshift-image-registry.svc:5000/ate-demo-counter/counter@sha256:...",
 	},
 
 	{

@@ -1,0 +1,53 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The OpenShift replacement for manifests/ate-install/atenet-router-monitoring.yaml.
+#
+# That file is a monitoring.googleapis.com/v1 PodMonitoring, a Google Managed
+# Prometheus object whose CRD exists only on GKE, so the openshift kustomize
+# component drops it from the install. This is the same scrape expressed as a
+# prometheus-operator PodMonitor, which every OpenShift cluster has the CRD for.
+#
+# Optional, and not applied by anything: it does nothing until user workload
+# monitoring is enabled, which is off by default and is a cluster-wide decision
+# that does not belong to this install. To turn it on:
+#
+#   oc -n openshift-monitoring patch configmap cluster-monitoring-config \
+#     --type=merge -p '{"data":{"config.yaml":"enableUserWorkload: true\n"}}'
+#
+# (create the ConfigMap with that data if it does not exist), then
+# `oc apply -f openshift/monitoring/`.
+#
+# What it collects is Envoy's own view of end-to-end request latency
+# (envoy_http_downstream_rq_time, milliseconds). That is context for the
+# per-stage latency dashboard, not an SLI -- the SLI is the OTLP
+# atenet.router.route.duration histogram, which goes out over the OTLP endpoint
+# and needs none of this. The admin API is loopback-only, so the scrape goes
+# through the envoy-metrics port (9902), a listener that forwards only
+# GET /stats/prometheus and /ready to it.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: atenet-router-envoy
+  namespace: ate-system
+  labels:
+    app: atenet-router
+spec:
+  selector:
+    matchLabels:
+      app: atenet-router
+  podMetricsEndpoints:
+  - port: envoy-metrics
+    path: /stats/prometheus
+    interval: 30s

@@ -1,0 +1,138 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# A gVisor worker pod is itself a sandbox: runsc puts the actor's code behind
+# a user-space kernel, and the capabilities below are what runsc needs to
+# build that sandbox, not what the actor gets. The actor never sees them --
+# runsc's own seccomp filter stands between the two.
+#
+# What this grants over `restricted-v2`, and why each item is unavoidable
+# (the set mirrors workerGvisorCapabilities in
+# cmd/atecontroller/internal/controllers/workerpool_apply.go):
+#
+#   SYS_ADMIN            pivot_root and the mount namespace runsc builds for
+#                        the sandbox root, plus cgroup delegation.
+#   NET_ADMIN, NET_RAW   the sandbox's veth and its netstack.
+#   SETUID, SETGID,      runsc drops from UID 0 to the sandbox UID and hands
+#   SETFCAP              the gofer its own reduced credential set.
+#   CHOWN, FOWNER,       preparing the sandbox rootfs and the checkpoint
+#   DAC_OVERRIDE         directory under /var/lib/ate/workers.
+#   IPC_LOCK             the per-sandbox pin ring runsc uses to speed up
+#                        teardown. Without it the kernel charges the ring to
+#                        uid 0 and it fails with ENOMEM over RLIMIT_MEMLOCK.
+#   runAsUser 0          runsc has to start privileged enough to do the
+#                        above before it drops. An arbitrary namespace UID
+#                        cannot pivot_root.
+#   hostPath             /var/lib/ate/workers/<id>, the state directory
+#                        atelet prepares for this worker. Checkpoints have to
+#                        outlive the pod, so they cannot live in an emptyDir.
+#   fixed MCS level      the same pair as substrate-atelet, so the worker can
+#                        read what atelet wrote. See 10-atelet-scc.yaml.
+#   ate_worker.process   a domain of its own, because runsc builds the mount
+#                        namespace its sentry lives in and container_t may not
+#                        do that. See openshift/node/selinux/ate_substrate.cil
+#                        for each permission it adds and the denial behind it.
+#                        Asking for a process type is only possible through an
+#                        SCC, so binding this one to the ateworker
+#                        ServiceAccount is what keeps the domain out of reach
+#                        of every other pod on the node.
+#
+# runtime/default seccomp is kept. runsc installs its own filter over the
+# guest, which is far tighter than anything the node would apply, and the host
+# syscalls runsc itself makes turned out to be ones runtime/default permits for
+# a container holding SYS_ADMIN. unconfined stays in the list below only so a
+# worker can be started without it while debugging a syscall denial.
+#
+# Still denied: privileged, privilege escalation, host network/PID/IPC, host
+# ports, every other capability, and any volume type not listed.
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: substrate-ateworker-gvisor
+  annotations:
+    kubernetes.io/description: >-
+      gVisor sandbox workers for Agent Substrate. Grants the capability set
+      runsc needs to construct a sandbox, an unconfined host seccomp profile,
+      and the worker's own state directory on the host. Intended for the
+      ateworker service account in worker-pool namespaces only.
+allowPrivilegedContainer: false
+allowPrivilegeEscalation: false
+allowHostNetwork: false
+allowHostPorts: false
+allowHostPID: false
+allowHostIPC: false
+allowHostDirVolumePlugin: true
+readOnlyRootFilesystem: false
+defaultAllowPrivilegeEscalation: false
+requiredDropCapabilities:
+- ALL
+allowedCapabilities:
+- CHOWN
+- DAC_OVERRIDE
+- FOWNER
+- IPC_LOCK
+- NET_ADMIN
+- NET_RAW
+- SETFCAP
+- SETGID
+- SETUID
+- SYS_ADMIN
+runAsUser:
+  type: MustRunAs
+  uid: 0
+seLinuxContext:
+  type: MustRunAs
+  seLinuxOptions:
+    type: ate_worker.process
+    level: s0:c700,c701
+fsGroup:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+seccompProfiles:
+- runtime/default
+- unconfined
+volumes:
+- downwardAPI
+- emptyDir
+- hostPath
+- projected
+users: []
+groups: []
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: substrate-ateworker-gvisor-scc
+rules:
+- apiGroups: ["security.openshift.io"]
+  resources: ["securitycontextconstraints"]
+  resourceNames: ["substrate-ateworker-gvisor"]
+  verbs: ["use"]
+---
+# Bound per worker-pool namespace, never cluster-wide: a new WorkerPool in a
+# new namespace needs its own RoleBinding, which keeps the grant visible.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: substrate-ateworker-gvisor-scc
+  namespace: ate-demo-counter
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: substrate-ateworker-gvisor-scc
+subjects:
+- kind: ServiceAccount
+  name: ateworker
+  namespace: ate-demo-counter

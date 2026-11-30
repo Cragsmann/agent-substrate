@@ -832,7 +832,10 @@ func expectedDeploymentApplyConfig(mutatePodSpec func(*corev1ac.PodSpecApplyConf
 	podSpecAC := corev1ac.PodSpec().
 		WithSecurityContext(corev1ac.PodSecurityContext().
 			WithRunAsUser(0).
-			WithRunAsGroup(0)).
+			WithRunAsGroup(0).
+			WithSysctls(corev1ac.Sysctl().
+				WithName("net.ipv4.ip_unprivileged_port_start").
+				WithValue("443"))).
 		WithVolumes(
 			corev1ac.Volume().
 				WithName(workerCapacityVolume).

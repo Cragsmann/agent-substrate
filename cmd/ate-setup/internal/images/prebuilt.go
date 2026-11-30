@@ -87,6 +87,12 @@ func (p *Prebuilt) ResolveBytes(ctx context.Context, manifest []byte) ([]byte, e
 // the digest is ko's own output shape, and leaves the reference legible in
 // `kubectl get`.
 func (p *Prebuilt) Pin(ctx context.Context, image string) (string, error) {
+	// An override replaces both halves of the lookup: it names the repository
+	// the cluster pulls from and carries the digest, which is the only way to
+	// install an image the installer itself cannot reach.
+	if ref, ok := p.src.Overrides[image]; ok {
+		return ref, nil
+	}
 	tagged := p.src.Repo + "/" + image + ":" + p.src.Tag
 	// A tag that already carries one is pinned as it stands. Looking it up
 	// would only append the same digest a second time, and the reference the

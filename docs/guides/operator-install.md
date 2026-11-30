@@ -13,6 +13,10 @@ environment variable, or a configuration document. This page describes the
 document, because it is the only one of the three an operator owns as a file,
 reviews in a change, and reuses across runs.
 
+An OpenShift cluster needs prerequisites this page does not cover — security
+context constraints, an SELinux policy, a CRI-O workload — applied before the
+installer runs. See [Installing on OpenShift](openshift.md).
+
 ## The document
 
 ```yaml
@@ -309,6 +313,7 @@ demos, the [benchmarks](benchmarking.md#settings), and the
 | `gcp.clusterLocation`                        | `CLUSTER_LOCATION`                              | `--gcp-cluster-location`                           | —                     | (global)                                 |
 | `gcp.clusterName`                            | `CLUSTER_NAME`                                  | `--gcp-cluster-name`                               | —                     | (global)                                 |
 | `gcp.projectID`                              | `PROJECT_ID`                                    | `--gcp-project-id`                                 | —                     | (global)                                 |
+| `images.overrides`                           | `ATE_IMAGE_OVERRIDES`                           | `--image-overrides`                                | —                     | (global)                                 |
 | `images.repo`                                | `ATE_IMAGE_REPO`                                | `--image-repo`                                     | —                     | (global)                                 |
 | `images.tag`                                 | `ATE_IMAGE_TAG`                                 | `--image-tag`                                      | —                     | (global)                                 |
 | `ingressAllowedSPIFFEIDs`                    | `ATE_INGRESS_ALLOWED_SPIFFE_IDS`                | `--ingress-allowed-spiffe-ids`                     | —                     | (global)                                 |
@@ -318,6 +323,7 @@ demos, the [benchmarks](benchmarking.md#settings), and the
 | `ko.dockerRepo`                              | `KO_DOCKER_REPO`                                | `--ko-docker-repo`                                 | —                     | (global)                                 |
 | `kubeconfig`                                 | `KUBECONFIG`                                    | `--kubeconfig`                                     | —                     | (global)                                 |
 | `namespace`                                  | `ATE_NAMESPACE`                                 | `--namespace`                                      | `ate-system`          | (global)                                 |
+| `openShift.enabled`                          | `ATE_INSTALL_OPENSHIFT`                         | `--openshift`                                      | `false`               | (global)                                 |
 | `otlpEndpoint`                               | `ATE_OTLP_ENDPOINT`                             | `--otlp-endpoint`                                  | —                     | (global)                                 |
 | `podcert.workersPerSigner`                   | `ATE_INSTALL_PODCERT_WORKERS_PER_SIGNER`        | `--podcert-workers-per-signer`                     | `0`                   | (global)                                 |
 | `preview`                                    | `ATE_PREVIEW`                                   | `--preview`                                        | —                     | (global)                                 |

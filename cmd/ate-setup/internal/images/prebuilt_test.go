@@ -359,6 +359,31 @@ func TestPrebuiltPin(t *testing.T) {
 	}
 }
 
+// An override is the reference, with no registry lookup behind it. That is the
+// whole point of it: the entry exists because the repository has no such image,
+// or because the name it carries only resolves from inside the cluster.
+func TestPrebuiltOverrides(t *testing.T) {
+	const counter = "registry.internal.svc:5000/demo/counter:v1" + digestSuffix
+	src := testSource
+	src.Overrides = map[string]string{"counter": counter}
+
+	registry := newStubRegistry()
+	p := images.NewPrebuilt(src, registry.digest)
+
+	got, err := p.ResolveBytes(context.Background(),
+		[]byte("a: ko://go.ate.dev/substrate/demos/counter\nb: ko://go.ate.dev/substrate/cmd/atelet\n"))
+	if err != nil {
+		t.Fatalf("ResolveBytes() error = %v", err)
+	}
+	want := "a: " + counter + "\nb: example.com/substrate/atelet:v1.2.3" + digestSuffix + "\n"
+	if string(got) != want {
+		t.Errorf("ResolveBytes() =\n%s\nwant:\n%s", got, want)
+	}
+	if n := registry.calls["example.com/substrate/counter:v1.2.3"]; n != 0 {
+		t.Errorf("an overridden image was looked up %d times, want 0", n)
+	}
+}
+
 // resolvedRef matches a rewritten reference in testSource's repository.
 var resolvedRef = regexp.MustCompile(regexp.QuoteMeta(testSource.Repo) + `/[^\s"',\]}]+`)
 

@@ -1,0 +1,73 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Reproduces, without any of Agent Substrate deployed, exactly what
+# internal/ateworker/cgroup.delegate() does on startup:
+#
+#   1. refuse to continue unless /proc/self/cgroup says "/" (private cgroup
+#      namespace),
+#   2. mkdir /sys/fs/cgroup/worker,
+#   3. move every pid out of the root cgroup into that leaf,
+#   4. enable each available controller via cgroup.subtree_control.
+#
+# Step 2 is the one that failed in the earlier lab. CRI-O mounts
+# /sys/fs/cgroup read-only, so the worker falls back to
+# mount(MS_REMOUNT|MS_BIND) and dies on an EACCES there. The denial is a
+# mount permission on the worker's own domain, not the cgroup label the
+# node-wide container_manage_cgroup boolean governs -- `semanage boolean -l`
+# shows that boolean off on a node where this pod works, and the kernel
+# labels cgroupfs from the filesystem context regardless of what policy asks
+# for. The annotation below asks CRI-O for a read-write mount in the first
+# place, so the fallback is never reached.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cgroup-delegation-probe
+  namespace: ate-demo-counter
+  annotations:
+    # Both selects the [crio.runtime.workloads.ate-cgroup-delegation] table
+    # from /etc/crio/crio.conf.d/99-ate-cgroup-delegation.conf and is the one
+    # setting that table allows; see openshift/node/crio.
+    cgroup2-mount-hierarchy-rw.crio.io: "true"
+spec:
+  serviceAccountName: ateworker
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: probe
+    image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+    command: ["/bin/sh", "-c", "sleep 3600"]
+    securityContext:
+      runAsUser: 0
+      runAsGroup: 0
+      privileged: false
+      allowPrivilegeEscalation: false
+      seccompProfile:
+        type: Unconfined
+      capabilities:
+        drop: ["ALL"]
+        add:
+        - CHOWN
+        - DAC_OVERRIDE
+        - FOWNER
+        - NET_ADMIN
+        - NET_RAW
+        - SETFCAP
+        - SETGID
+        - SETUID
+        - SYS_ADMIN
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi

@@ -200,7 +200,24 @@ func buildDeploymentApplyConfig(wp *atev1.WorkerPool, otel workerOTelSettings, s
 	podSpecAC := corev1ac.PodSpec().
 		WithSecurityContext(corev1ac.PodSecurityContext().
 			WithRunAsUser(0).
-			WithRunAsGroup(0)).
+			WithRunAsGroup(0).
+			// The atunnel listener binds :443, which the worker cannot do with
+			// CAP_NET_BIND_SERVICE dropped. Lowering the privileged-port
+			// boundary to 443 is the narrower of the two ways to allow it: the
+			// sysctl is namespaced to this pod's network namespace and is on
+			// the kubelet's safe list, while the capability would apply to
+			// every port below 1024. Nothing in the pod netns listens lower --
+			// the only other ports are 8443 and 8080, and the DNS relay runs in
+			// the actor's own netns, which actornet configures separately.
+			//
+			// Most kubelets already default the same sysctl to 0, which is why
+			// this was not needed before; CRI-O on OpenShift leaves it at 1024,
+			// and the worker died with "while opening atunnel listener: listen
+			// tcp :443: bind: permission denied". Declaring it keeps the worker
+			// off a node default either way.
+			WithSysctls(corev1ac.Sysctl().
+				WithName("net.ipv4.ip_unprivileged_port_start").
+				WithValue("443"))).
 		WithVolumes(
 			corev1ac.Volume().
 				WithName(workerCapacityVolume).

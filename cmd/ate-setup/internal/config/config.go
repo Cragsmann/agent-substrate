@@ -89,6 +89,14 @@ type Config struct {
 	// Kind selects the local Kind install profile (ATE_INSTALL_KIND).
 	Kind bool
 
+	// OpenShift layers the openshift kustomize component over every control
+	// plane apply (ATE_INSTALL_OPENSHIFT). It covers the manifest differences
+	// an OpenShift cluster forces -- SCC-assigned UIDs, CRI-O's privileged
+	// port boundary, and no GKE behind the object store. The cluster-scoped
+	// half of the port (SCCs, the SELinux policy, rustfs) is applied
+	// separately from openshift/; see docs/guides/openshift.md.
+	OpenShift bool
+
 	// Namespace is the namespace the control plane is installed into, from
 	// ATE_NAMESPACE. It defaults to the canonical installdefaults.SystemNamespace,
 	// so an install that does not set it is unaffected. The checked-in manifests
@@ -304,9 +312,9 @@ func (c *Config) TransferServiceAccount() string {
 // RequireTransferServiceAccount fails when the install would deploy
 // ate-api-server on GCS without a transfer service account. Its credential
 // exchange impersonates the account and refuses to start without one.
-// ate-setup installs GCS everywhere but kind, which uses S3.
+// ate-setup installs GCS everywhere but kind and OpenShift, which use S3.
 func (c *Config) RequireTransferServiceAccount() error {
-	if c.Kind {
+	if c.Kind || c.OpenShift {
 		return nil
 	}
 	if c.TransferGSAName == "" {
@@ -513,6 +521,10 @@ func (c *Config) ScriptEnv() []string {
 	delete(merged, "ATE_INSTALL_CORDON_SYSTEM_INFRA_COMPONENTS")
 	if c.CordonSystemInfraComponents {
 		merged["ATE_INSTALL_CORDON_SYSTEM_INFRA_COMPONENTS"] = "true"
+	}
+	delete(merged, "ATE_INSTALL_OPENSHIFT")
+	if c.OpenShift {
+		merged["ATE_INSTALL_OPENSHIFT"] = "true"
 	}
 	delete(merged, "ATE_INSTALL_FAKE_DATA_PLANE")
 	if c.FakeDataPlane {

@@ -17,9 +17,28 @@ ref="$(KO_DOCKER_REPO=localhost:5001 go run github.com/google/ko@v0.18.0 \
 echo "counter image: ${ref}"
 
 cd demos/counter
+# Reset the demo templates to pristine before editing, so re-running this
+# script, or switching ATE_SANDBOX_CLASS, starts from the upstream tag.
+git checkout -- .
+
+if [[ "${ATE_SANDBOX_CLASS}" == "microvm" ]]; then
+  # Rewrite the counter pool and actor template to the microVM shape, keeping
+  # the demo-counter names: the demo's registration deploys and waits on
+  # those, and the scripts patch and verify them by name. The upstream
+  # microvm pair differs beyond the class: 2 replicas, a configRef, and a
+  # 120s wakeup probe (microVM boots slower than the 30s default).
+  sed -e 's/ate-demo-counter-microvm/ate-demo-counter/g' \
+      -e 's/counter-microvm/counter/g' \
+      counter-microvm.yaml.tmpl > counter.yaml.tmpl
+  sed -e 's/ate-demo-counter-microvm/ate-demo-counter/g' \
+      -e 's/counter-microvm/counter/g' \
+      counter-microvm-template.yaml.tmpl > counter-template.yaml.tmpl
+fi
+
 sed -i.bak "s#image: ko://go.ate.dev/substrate/demos/counter#image: ${ref}#; s#image: localhost:5001/counter@sha256:[0-9a-f]*#image: ${ref}#" \
   counter-template.yaml.tmpl
-sed -i.bak "s#workerImage: ko://go.ate.dev/substrate/cmd/ateworker-gvisor#workerImage: ${WORKER_IMAGE}#" \
+sed -i.bak -e "s#workerImage: ko://go.ate.dev/substrate/cmd/ateworker-gvisor#workerImage: ${WORKER_IMAGE_GVISOR}#" \
+            -e "s#workerImage: ko://go.ate.dev/substrate/cmd/ateworker-microvm#workerImage: ${WORKER_IMAGE_MICROVM}#" \
   counter.yaml.tmpl
 rm -f ./*.bak
-grep -n "image:" counter-template.yaml.tmpl counter.yaml.tmpl
+grep -n "image:" counter.yaml.tmpl counter-template.yaml.tmpl

@@ -21,4 +21,22 @@ for r in clustertrustbundles podcertificaterequests; do
     missing=1
   fi
 done
+
+# The microVM sandbox needs /dev/kvm on the nodes its workers run on. Without
+# it the device plugin never advertises ate.dev/kvm and the worker pods stay
+# Pending. GCP exposes it only with nested virtualization enabled on the VM
+# (or on metal instances); cluster-bot/CI clusters have neither.
+if [[ "${ATE_SANDBOX_CLASS:-}" == "microvm" ]]; then
+  kvm=0
+  for node in $(oc get nodes -l node-role.kubernetes.io/worker= -o name); do
+    if oc debug "${node}" -- chroot /host sh -c 'test -e /dev/kvm' >/dev/null 2>&1; then
+      echo "ok: ${node##*/} has /dev/kvm"
+      kvm=1
+    fi
+  done
+  if [[ "${kvm}" -eq 0 ]]; then
+    echo "MISSING: no worker node has /dev/kvm; the microVM class needs nested virtualization or metal instances" >&2
+    missing=1
+  fi
+fi
 exit "${missing}"

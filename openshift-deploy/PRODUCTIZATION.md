@@ -39,7 +39,7 @@ Each shortcut marks a gap a product must close.
 | Namespace labels and SCC bindings by script | Every worker namespace needs them | The Operator does it |
 | rustfs for snapshots (1 GiB, fixed passwords) | Only option without cloud setup | Object storage or OpenShift Data Foundation |
 | Single PostgreSQL from Docker Hub | The installer bundles it | Supported PostgreSQL with HA and backups |
-| Plain HTTP registry for actor images | atelet pulls images itself, anonymously on OpenShift | atelet uses the cluster's pull secret, mirrors and CAs |
+| Plain HTTP registry for actor images | atelet pulls images itself, anonymously on OpenShift | An OpenShift install profile points the local-registry replacement at the internal registry, and atelet uses the cluster's pull secret, mirrors and CAs |
 | Images built on a laptop | Developer tooling | Konflux builds |
 | microVM files staged with a `docker` stand-in and a policy exception | The installer's staging assumes kind | The Operator stages them in-cluster |
 
@@ -147,7 +147,7 @@ Ordered by priority. Downstream-only work, such as the Operator and the SELinux 
 | Priority | Change | Why | Effort |
 |---|---|---|---|
 | P0 | Make atelet's GKE credential settings optional | On non-GKE nodes the default manifest creates an empty config file, and atelet exits | S |
-| P0 | Make atelet honor the cluster's pull secret, mirrors, CAs and signature policy, or pull through CRI-O | Actor images bypass cluster image policy and disconnected setups | M to L |
+| P0 | Make atelet honor the cluster's pull secret, mirrors, CAs and signature policy, or pull through CRI-O | Actor images bypass cluster image policy and disconnected setups, and cannot be pulled from the OpenShift internal registry, where customers will keep them | M to L |
 | P0 | Set `ip_unprivileged_port_start` on ate-api-server and worker pods | Port 443 fails on CRI-O. Confirm the worker case first | S |
 | P1 | Support SELinux-enforcing nodes without `spc_t` | Consistent labels on shared directories, and documented policy needs | M |
 | P1 | Let WorkerPools set a `runtimeClassName` | Needed for Kata (option B) | S |
@@ -155,6 +155,7 @@ Ordered by priority. Downstream-only work, such as the Operator and the SELinux 
 | P1 | S3 snapshot storage in the installer without Google Cloud settings | The storage plugin already supports S3 | M |
 | P1 | TokenReview authentication in ate-api-server | Lets OpenShift users authenticate as themselves | M |
 | P1 | OpenShift lane in upstream CI | Catches regressions early | M |
+| P1 | Let the local-registry replacement point at a TLS registry | `parseRef` in the image cache forces an insecure pull for any rewritten ref, so the developer workflow of pushing to `localhost` and rewriting cannot target an HTTPS registry such as the OpenShift internal registry. Customers referencing the registry directly need the P0 pull-secret and CA change instead | S |
 | P2 | microVM file staging outside kind | The installer stages with local docker and for one architecture | S to M |
 
 ## Suggested phases

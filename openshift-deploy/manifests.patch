@@ -29,3 +29,20 @@ index 7036665b..09ed4f79 100644
        initContainers:
        - name: objectstore-plugin
          image: ko://go.ate.dev/substrate/cmd/objectstore-plugin
+diff --git a/manifests/ate-install/kind/rustfs.yaml b/manifests/ate-install/kind/rustfs.yaml
+index 6183258..f315a2c 100644
+--- a/manifests/ate-install/kind/rustfs.yaml
++++ b/manifests/ate-install/kind/rustfs.yaml
+@@ -156,6 +156,12 @@ spec:
+           values:
+           - ate-api-server
+           - atelet
++    # OpenShift: docker-rustfs-shim.sh uploads microVM assets from a pod with
++    # this label. It cannot reuse the app= labels above: the atelet DaemonSet
++    # and ate-api-server Deployment select those and would adopt the pod.
++    - podSelector:
++        matchLabels:
++          ate.dev/rustfs-uploader: "true"
+     - podSelector:
+         matchLabels:
+           batch.kubernetes.io/job-name: rustfs-bucket-init

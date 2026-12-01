@@ -291,8 +291,6 @@ func buildConfig(root string, env map[string]string, r *Resolved) (*Config, erro
 	return cfg, nil
 }
 
-// splitList splits a comma-separated value, dropping empty items, so an empty
-// value is no items rather than one empty one.
 // splitPairs reads a comma-separated NAME=VALUE list. An item without "=" is
 // dropped rather than rejected: the only caller is an optional override list,
 // and a silently ignored entry surfaces as the lookup it was meant to replace.
@@ -311,6 +309,8 @@ func splitPairs(raw string) map[string]string {
 	return out
 }
 
+// splitList splits a comma-separated value, dropping empty items, so an empty
+// value is no items rather than one empty one.
 func splitList(raw string) []string {
 	var out []string
 	for _, item := range strings.Split(raw, ",") {

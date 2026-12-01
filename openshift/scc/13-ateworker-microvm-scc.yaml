@@ -1,0 +1,168 @@
+# Copyright 2026 The Agent Substrate Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# The micro-VM counterpart to 11-ateworker-gvisor-scc.yaml. A micro-VM worker
+# pod is a sandbox the same way the gVisor one is: the actor runs inside a
+# guest kernel under cloud-hypervisor, and the capabilities below are what the
+# worker needs to build that VM and its virtiofs backend, not what the actor
+# gets.
+#
+# This is a second SCC rather than a widening of the gVisor one because the
+# two sets differ in *both* directions -- admitting micro-VM workers under
+# substrate-ateworker-gvisor would leave them short of three capabilities and
+# holding two they must not have:
+#
+#   added    MKNOD, FSETID   guest device nodes and setgid files, through
+#                            virtiofsd.
+#            SETPCAP         virtiofsd's serving child drops its bounding set
+#                            with PR_CAPBSET_DROP, which libcap-ng only issues
+#                            while CAP_SETPCAP is effective. Without it a
+#                            virtiofsd built against unpatched libcap-ng
+#                            (>= 0.8.1) refuses to start.
+#   dropped  NET_RAW         the tap is created with NET_ADMIN; nothing here
+#                            opens a raw socket.
+#            IPC_LOCK        the pin ring is a runsc mechanism.
+#
+# What this grants over `restricted-v2` (the set mirrors
+# workerMicroVMCapabilities in
+# cmd/atecontroller/internal/controllers/workerpool_apply.go, which carries the
+# per-capability reasoning):
+#
+#   SYS_ADMIN            the worker's own mounts -- /run/kata-containers shared
+#                        with the guest, the /proc/sys remount inside the
+#                        actor's netns, and cgroup delegation.
+#   NET_ADMIN            the actor's tap, created inside the actor's network
+#                        namespace and handed to cloud-hypervisor as an open
+#                        fd. See the tun_tap_device_t rule in
+#                        openshift/node/selinux/ate_substrate.cil, which this
+#                        SCC's process type is what makes reachable.
+#   SETUID, SETGID,      virtiofsd's eight default child capabilities, which it
+#   SETFCAP, MKNOD,      needs to represent guest file ownership, modes and
+#   FSETID, CHOWN,       device nodes faithfully on the host backing store.
+#   FOWNER, DAC_OVERRIDE DAC_READ_SEARCH is deliberately *not* among them:
+#                        virtiofsd only wants it for file handles, and
+#                        virtiofsdArgs turns file handles off.
+#   SETPCAP              as above.
+#   runAsUser 0          the worker sets up the VM's devices, mounts and
+#                        network before cloud-hypervisor and virtiofsd drop
+#                        into their own sandboxes. An arbitrary namespace UID
+#                        cannot do any of it.
+#   hostPath             /var/lib/ate/workers/<id>, the state directory atelet
+#                        prepares for this worker, and /dev/net/tun. Both
+#                        runtimes default-allow the tun clone device
+#                        (c 10:200) in the device cgroup, so it is an ordinary
+#                        bind mount rather than a device-plugin resource;
+#                        /dev/kvm is not default-allowed and comes from
+#                        atelet's device plugin as ate.dev/kvm instead, which
+#                        is an extended resource and not an SCC concern.
+#   fixed MCS level      the same pair as substrate-atelet, so the worker can
+#                        read what atelet wrote. See 10-atelet-scc.yaml.
+#   ate_worker.process   shared with the gVisor worker. Asking for a process
+#                        type is only possible through an SCC, so which
+#                        ServiceAccounts these two SCCs are bound to is what
+#                        keeps the domain out of reach of every other pod on
+#                        the node.
+#
+# seccomp is unconfined, and unlike the gVisor SCC there is no tighter option
+# to fall back to: virtiofsd's serving child pivot_root()s, which
+# runtime/default denies whatever capabilities the worker holds. The trade
+# favours containing the guest -- virtiofsd parses requests from it, so its own
+# namespaces are part of the guest-to-host boundary -- and both guest-facing
+# processes confine themselves regardless, virtiofsd with its own seccomp
+# filter and eight capabilities, cloud-hypervisor with per-thread filters.
+# Replacing this with a profile tailored to the runtime is the obvious
+# follow-up.
+#
+# Still denied: privileged, privilege escalation, host network/PID/IPC, host
+# ports, every other capability, and any volume type not listed.
+#
+# No RoleBinding ships with this file, deliberately and unlike
+# 11-ateworker-gvisor-scc.yaml. Nothing in the install creates a micro-VM
+# WorkerPool yet -- ate-setup's micro-VM asset staging has no non-Kind path --
+# so binding this would hand the counter demo's ateworker ServiceAccount a
+# capability set nothing it runs needs. Create the binding in the same commit
+# as the first micro-VM WorkerPool, naming that pool's namespace:
+#
+#   oc create rolebinding substrate-ateworker-microvm-scc \
+#     --clusterrole=substrate-ateworker-microvm-scc \
+#     --serviceaccount=<namespace>:ateworker -n <namespace>
+#
+# A micro-VM WorkerPool also needs the cgroup2-mount-hierarchy-rw.crio.io
+# annotation on its pod template, the same as a gVisor one; that is not an SCC
+# concern, but it is the other thing that is easy to leave out.
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: substrate-ateworker-microvm
+  annotations:
+    kubernetes.io/description: >-
+      micro-VM (kata + cloud-hypervisor) sandbox workers for Agent Substrate.
+      Grants the capability set the worker needs to construct a VM and its
+      virtiofs backend, an unconfined host seccomp profile, and the worker's
+      own state directory plus /dev/net/tun on the host. Intended for the
+      ateworker service account in micro-VM worker-pool namespaces only.
+allowPrivilegedContainer: false
+allowPrivilegeEscalation: false
+allowHostNetwork: false
+allowHostPorts: false
+allowHostPID: false
+allowHostIPC: false
+allowHostDirVolumePlugin: true
+readOnlyRootFilesystem: false
+defaultAllowPrivilegeEscalation: false
+requiredDropCapabilities:
+- ALL
+allowedCapabilities:
+- CHOWN
+- DAC_OVERRIDE
+- FOWNER
+- FSETID
+- MKNOD
+- NET_ADMIN
+- SETFCAP
+- SETGID
+- SETPCAP
+- SETUID
+- SYS_ADMIN
+runAsUser:
+  type: MustRunAs
+  uid: 0
+seLinuxContext:
+  type: MustRunAs
+  seLinuxOptions:
+    type: ate_worker.process
+    level: s0:c700,c701
+fsGroup:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+seccompProfiles:
+- unconfined
+volumes:
+- downwardAPI
+- emptyDir
+- hostPath
+- projected
+users: []
+groups: []
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: substrate-ateworker-microvm-scc
+rules:
+- apiGroups: ["security.openshift.io"]
+  resources: ["securitycontextconstraints"]
+  resourceNames: ["substrate-ateworker-microvm"]
+  verbs: ["use"]

@@ -67,17 +67,39 @@ oc apply -f openshift/scc/
 
 This creates the `ate-system` and `ate-demo-counter` namespaces up front — the
 SCC role bindings have to name ServiceAccounts in them before `ate-setup` runs
-— and three SCCs, each bound by a `RoleBinding` to exactly one ServiceAccount:
+— and four SCCs:
 
 | SCC | ServiceAccount | Grants over `restricted-v2` |
 |---|---|---|
 | `substrate-atelet` | `ate-system/atelet` | `/var/lib/ate` and the two kubelet socket directories as hostPaths, `/dev` read-only, UID 0, the four file-ownership capabilities, a fixed MCS level, and the `ate_atelet.process` domain |
 | `substrate-ateworker-gvisor` | `ate-demo-counter/ateworker` | the capability set `runsc` needs to build a sandbox, UID 0, the worker's own state hostPath, the same MCS level, and the `ate_worker.process` domain |
+| `substrate-ateworker-microvm` | *(none — see below)* | the capability set a `kata` + `cloud-hypervisor` worker needs, UID 0, the worker's state hostPath and `/dev/net/tun`, the same MCS level and domain |
 | `substrate-postgres` | `ate-system/substrate-postgres` | UID 0 and `fsGroup` 70, nothing else |
 
-All three keep `allowPrivilegedContainer: false`,
-`allowPrivilegeEscalation: false`, no host network, PID or IPC namespace, no
-host ports, and `runtime/default` seccomp.
+All four keep `allowPrivilegedContainer: false`,
+`allowPrivilegeEscalation: false`, no host network, PID or IPC namespace, and
+no host ports.
+
+The first, second and fourth are each bound by a `RoleBinding` to exactly one
+ServiceAccount. `substrate-ateworker-microvm` ships **unbound**: nothing in
+this install creates a micro-VM `WorkerPool` (see [Known gaps](#known-gaps)), and
+binding it would hand `ate-demo-counter`'s `ateworker` a capability set nothing
+it runs needs. Bind it in the namespace of the first micro-VM pool:
+
+```bash
+oc create rolebinding substrate-ateworker-microvm-scc \
+  --clusterrole=substrate-ateworker-microvm-scc \
+  --serviceaccount=<namespace>:ateworker -n <namespace>
+```
+
+> [!NOTE]
+> Binding both worker SCCs in one namespace is safe but not advisable. It is
+> safe because their capability sets differ in both directions — a gVisor pod
+> asks for `NET_RAW` and `IPC_LOCK`, which the micro-VM SCC does not allow, and
+> a micro-VM pod asks for `MKNOD`, `FSETID` and `SETPCAP`, which the gVisor SCC
+> does not — so each pod validates against exactly one of them and OpenShift's
+> choice is not ordering-dependent. It is still better to bind only the SCC for
+> the class that namespace actually runs.
 
 > [!IMPORTANT]
 > The worker SCC is bound **per namespace**, not cluster-wide. The shipped
@@ -482,9 +504,22 @@ not exist until a user creates it. The e2e suites make their own namespaces,
 so they hit this on every run — see
 [Optional: the e2e suites](#optional-the-e2e-suites).
 
-**The microVM sandbox class is untested on OpenShift.** Everything above was
-verified with `gvisor` only. The microVM path needs `/dev/kvm` on the node and
-very likely a fourth SCC.
+**The microVM sandbox class is not installable on OpenShift.** Everything in
+the steps above was verified with `gvisor` only, and `ate-setup` cannot stage
+the micro-VM assets outside kind: `microVMBucket()` wants a GCS bucket and
+`gcloud` off kind, and `stageMicroVMAssetsToRustfs` shells out to
+`docker run --network container:<kind-node>`, which has no OpenShift
+equivalent. `demos/counter/counter-microvm.yaml.tmpl` also carries no
+`cgroup2-mount-hierarchy-rw.crio.io` annotation, so the bundled micro-VM demo
+would fail cgroup delegation even once the assets were there.
+
+What *is* in place, because the class was stood up by hand to find out what it
+needs: the `tun_tap_device_t` rule in the SELinux module, and
+`substrate-ateworker-microvm` in `openshift/scc/`. With the four assets staged
+into the object store by hand and that SCC bound, a `microvm` `WorkerPool`
+admits, a counter actor boots and serves, and a suspend/resume preserves guest
+memory — `privileged: false`, SELinux enforcing, `/dev/kvm` through atelet's
+device plugin. So what remains is packaging, not policy.
 
 ## Troubleshooting
 

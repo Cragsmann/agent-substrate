@@ -41,12 +41,31 @@
 ;
 ;   - It has to register with the kubelet's device-plugin socket, and
 ;     connectto is checked against the listening process -- kubelet_t. No
-;     label on the socket file and no capability grants it; the only way is an
-;     allow rule naming kubelet_t as the target. Written from container_t that
-;     rule would let *every* container on the node open a connection to the
+;     label on the socket file and no capability grants it; it takes an allow
+;     rule naming kubelet_t as the target. Written from container_t that rule
+;     would let *every* container on the node open a connection to the
 ;     kubelet, on every node the policy is loaded on, and MCS would not narrow
 ;     it because kubelet_t runs at s0 and every container's level dominates
 ;     s0. Written from a domain only atelet can hold, it reaches atelet.
+;
+;     NOTE: this is not the only way, and an earlier version of this comment
+;     claimed it was. container-selinux already ships a narrow stock domain
+;     carrying exactly this rule and nothing else aimed at the kubelet:
+;
+;       (allow container_device_plugin_t kubelet_t (unix_stream_socket (connectto)))
+;
+;     -- the only rule in container-selinux 2.248.0 with kubelet_t as target.
+;     It is a member of container_domain, container_net_domain and
+;     mcs_constrained_type, so it is an ordinary MCS-constrained container
+;     domain that happens to be allowed to register a device plugin, which is
+;     what atelet is. Asking for it still requires an SCC, so the "only atelet
+;     can hold it" property is preserved by the same mechanism. Verified on a
+;     stock OCP 5.1 node: a container_device_plugin_t pod connects to
+;     kubelet.sock, an otherwise identical container_t pod is denied.
+;
+;     The second reason below is the one that still needs a type of our own,
+;     and it needs one rule rather than a domain. Whether to keep this block
+;     at all is finding 30/33 in review-6968a6b1.md.
 ;
 ;   - The worker domain below has to be reachable from atelet and no one else.
 ;     While atelet was container_t that rule had to name container_t as its
@@ -77,10 +96,14 @@
   ; processes, or any other node service.
   (allow process kubelet_t (unix_stream_socket (connectto)))
 
-  ; The kubelet connecting back: a device plugin registers by handing the
+  ; The kubelet connecting back -- a device plugin registers by handing the
   ; kubelet the path of a socket of its own in the same directory, which the
-  ; kubelet then dials for the device list.
-  (allow kubelet_t process (unix_stream_socket (connectto)))
+  ; kubelet then dials for the device list -- needs no rule and never did.
+  ; kubelet_t is a member of unconfined_domain_type on RHCOS, and the kubelet
+  ; really runs in it (system_u:system_r:kubelet_t:s0-s0:c0.c1023), so it is
+  ; allowed to dial anything. Consistent with that, container-selinux has no
+  ; (allow kubelet_t container_device_plugin_t ...) rule either, and stock
+  ; device plugins work regardless. The rule that used to be here was dead.
 
   ; atelet drives each worker over a Unix socket the worker listens on in its
   ; state directory, /var/lib/ate/workers/<pod-uid>/worker.sock. connectto is

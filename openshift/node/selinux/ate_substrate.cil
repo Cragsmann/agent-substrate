@@ -13,7 +13,9 @@
 ; limitations under the License.
 
 ; SELinux domains for Agent Substrate on OpenShift: ate_atelet.process for the
-; node daemon and ate_worker.process for the gVisor worker pods.
+; node daemon and ate_worker.process for the worker pods of either sandbox
+; class. Most of what ate_worker grants is what gVisor needs, since that is the
+; class this branch installs; the one micro-VM rule is marked as such.
 ;
 ; Both are composed from the udica templates container-selinux ships in
 ; /usr/share/udica/templates, which is the supported way to derive a container
@@ -100,10 +102,11 @@
 )
 
 ; ---------------------------------------------------------------------------
-; ateworker: the gVisor sandbox pods
+; ateworker: the sandbox pods
 ; ---------------------------------------------------------------------------
 ;
-; The worker runs runsc, and runsc is itself a sandbox runtime -- it builds the
+; Under the gVisor class the worker runs runsc, and runsc is itself a sandbox
+; runtime -- it builds the
 ; mount namespace its sentry lives in, out of a tmpfs it mounts, a procfs it
 ; mounts into that, and a chroot it then seals read-only. container_t, the type
 ; every container on the node would otherwise get, is written for workloads
@@ -269,4 +272,26 @@
   ;   Could not acquire a worker epoch; will retry ... dial unix
   ;   /var/lib/ate/worker-support.sock: connect: permission denied
   (allow process ate_atelet.process (unix_stream_socket (connectto)))
+
+  ; ---------------------------------------------------------------------
+  ; /dev/net/tun, for the micro-VM class
+  ; ---------------------------------------------------------------------
+  ;
+  ; A micro-VM actor's NIC is a tap the worker creates inside the actor's
+  ; network namespace and hands to cloud-hypervisor as an open fd. Creating
+  ; it means opening /dev/net/tun and TUNSETIFF on it. container-selinux
+  ; grants container_domain nothing on tun_tap_device_t, so the open fails
+  ; and the actor never boots:
+  ;
+  ;   avc: denied { read write } for comm="ateworker-micro" name="tun"
+  ;     scontext=...:ate_worker.process:s0:c700,c701
+  ;     tcontext=...:tun_tap_device_t:s0 tclass=chr_file
+  ;
+  ;   while building tap: while executing function in target netns:
+  ;   creating tap "tap0_kata": permission denied
+  ;
+  ; This is the clone device, not an interface: an fd from it is only ever a
+  ; tap in the netns the opener is in, and the worker is in the actor's own
+  ; namespace when it opens it. The gVisor class never opens it.
+  (allow process tun_tap_device_t (chr_file (getattr ioctl open read write)))
 )

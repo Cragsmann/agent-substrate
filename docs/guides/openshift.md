@@ -359,10 +359,11 @@ workload from step 4:
 
 It is inert on a node without that drop-in and on runtimes other than CRI-O, so
 it costs nothing on kind or GKE. **Any other `WorkerPool` you create on
-OpenShift needs it too.** The other bundled gVisor demos — jupyter, egress,
-claude-code-multiplex, parking, sandbox and multi-template — do not carry it,
-and their workers will exit at startup with `while setting up cgroup
-delegation` until they do. Each also needs a `substrate-ateworker-gvisor`
+OpenShift needs it too.** Only `counter` and `counter-microvm` carry it; the
+rest of the bundled demos — jupyter, egress, egress-microvm,
+claude-code-multiplex, parking, sandbox and multi-template — do not, and their
+workers will exit at startup with `while setting up cgroup delegation` until
+they do. Each also needs a `substrate-ateworker-gvisor`
 `RoleBinding` in its namespace, and — on a from-source install, where the
 worker image is in `ate-images` — a `system:image-puller` `RoleBinding` there
 for `system:serviceaccounts:<namespace>`, or the pool's pods sit in
@@ -569,22 +570,36 @@ not exist until a user creates it. The e2e suites make their own namespaces,
 so they hit this on every run — see
 [Optional: the e2e suites](#optional-the-e2e-suites).
 
-**The microVM sandbox class is not installable on OpenShift.** Everything in
-the steps above was verified with `gvisor` only, and `ate-setup` cannot stage
-the micro-VM assets outside kind: `microVMBucket()` wants a GCS bucket and
-`gcloud` off kind, and `stageMicroVMAssetsToRustfs` shells out to
+**`ate-setup` cannot stage the micro-VM assets on OpenShift.** The policy for
+the class is complete and verified (below); only the asset plumbing is
+missing. `--sandbox-classes=microvm` fails off kind because
+`microVMBucket()` wants a GCS bucket and `gcloud`, while
+`stageMicroVMAssetsToRustfs` shells out to
 `docker run --network container:<kind-node>`, which has no OpenShift
-equivalent. `demos/counter/counter-microvm.yaml.tmpl` also carries no
-`cgroup2-mount-hierarchy-rw.crio.io` annotation, so the bundled micro-VM demo
-would fail cgroup delegation even once the assets were there.
+equivalent. Note that `--sandbox-classes` selects *only* which SandboxConfigs
+get installed — it does not change the control plane — so staging the four
+assets and applying the rendered `microvm` SandboxConfig by hand is exactly
+equivalent to what the flag would have done.
 
-What *is* in place, because the class was stood up by hand to find out what it
-needs: the `tun_tap_device_t` rule in the SELinux module, and
-`substrate-ateworker-microvm` in `openshift/scc/`. With the four assets staged
-into the object store by hand and that SCC bound, a `microvm` `WorkerPool`
-admits, a counter actor boots and serves, and a suspend/resume preserves guest
-memory — `privileged: false`, SELinux enforcing, `/dev/kvm` through atelet's
-device plugin. So what remains is packaging, not policy.
+The assets are `cloud-hypervisor`, `virtiofsd`, `vmlinux` and `rootfs.img`,
+each stored at `<bucket>/microvm-assets/<arch>/<sha256>` with the digests
+`manifests/ate-install/sandboxconfig-microvm.yaml.tmpl` already lists. Sharing
+the snapshot bucket is fine: the plugin's refusal is structural — it rejects
+object names that parse as `atespaces/…/snapshots/…`, not ones that merely
+share a bucket with snapshots. Render that template with `BUCKET_SCHEME=s3`
+and `ASSET_BUCKET_NAME` set to the rustfs bucket, `oc apply` it, and bind
+`substrate-ateworker-microvm` as in [step 1](#1-security-context-constraints).
+
+Verified end to end on a single-node 5.1 cluster with `/dev/kvm`: the pool goes
+2/2 Ready on `SandboxConfig microvm` with `RESOLVED=True`, the golden snapshot
+builds, and a counter actor serves 1→2→3, suspends to `ACTOR_STATE_SUSPENDED`
+with no worker pod, and resumes at **4** — the in-RAM counter, so guest memory
+round-tripped. The worker pod runs under `substrate-ateworker-microvm` with
+`privileged: false`, `allowPrivilegeEscalation: false` and `drop: [ALL]` plus
+a named capability list; `cloud-hypervisor` and `virtiofsd` both run as
+`ate_worker.process:s0:c700,c701` holding `/dev/kvm` (`kvm_device_t`) and
+`/dev/net/tun` (`tun_tap_device_t`) with SELinux `Enforcing` and zero AVC
+denials. So what remains is packaging, not policy.
 
 ## Troubleshooting
 

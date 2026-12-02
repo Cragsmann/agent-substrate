@@ -44,6 +44,15 @@ spec:
       name: microvm
   workerImage: ko://go.ate.dev/substrate/cmd/ateworker-microvm
   template:
+    # Opt the worker pods into a read-write cgroup v2 hierarchy, exactly as the
+    # gVisor pool in counter.yaml.tmpl does and for the same reason:
+    # internal/ateworker/cgroup creates a leaf under /sys/fs/cgroup, which CRI-O
+    # mounts read-only by default. The annotation is the single setting of the
+    # CRI-O workload table installed by
+    # openshift/node/99-ate-cgroup-delegation.yaml, and is inert on a node
+    # without that table and on runtimes other than CRI-O.
+    annotations:
+      cgroup2-mount-hierarchy-rw.crio.io: "true"
     # Per-worker resources: these size the worker POD and advertise its
     # scheduling capacity (the per-actor ceiling). The micro-VM sandbox itself is
     # sized by the ActorTemplate's resources in counter-microvm-template.yaml.tmpl,

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Regenerates ../99-master-ate-cgroup-delegation.yaml from
+# Regenerates ../99-ate-cgroup-delegation.yaml from
 # ate-cgroup-delegation.conf.
 #
 # Ignition can only carry a file's bytes inline, so the drop-in ends up base64
@@ -22,17 +22,45 @@
 # afterwards and commit both.
 #
 #   ./openshift/node/crio/generate-machineconfig.sh
-#   git diff openshift/node/99-master-ate-cgroup-delegation.yaml
+#   git diff openshift/node/99-ate-cgroup-delegation.yaml
 
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 conf="${here}/ate-cgroup-delegation.conf"
-out="${here}/../99-master-ate-cgroup-delegation.yaml"
+out="${here}/../99-ate-cgroup-delegation.yaml"
 
 b64="$(base64 -w0 < "${conf}")"
 
-cat > "${out}" <<YAML
+# One MachineConfig per pool, both in this one file -- see the long note in
+# openshift/node/selinux/generate-machineconfig.sh. The short version: a
+# MachineConfig selects one pool, worker pods never land on a tainted master,
+# and keeping the pair in one generated file is what stops the two from
+# drifting apart.
+emit() {
+  local role="$1"
+cat <<YAML
+apiVersion: machineconfiguration.openshift.io/v1
+kind: MachineConfig
+metadata:
+  name: 99-${role}-ate-cgroup-delegation
+  labels:
+    machineconfiguration.openshift.io/role: ${role}
+spec:
+  config:
+    ignition:
+      version: 3.4.0
+    storage:
+      files:
+      - path: /etc/crio/crio.conf.d/99-ate-cgroup-delegation.conf
+        mode: 0644
+        overwrite: true
+        contents:
+          source: data:text/plain;charset=utf-8;base64,${b64}
+YAML
+}
+
+cat > "${out}" <<'YAML'
 # Copyright 2026 The Agent Substrate Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -57,29 +85,20 @@ cat > "${out}" <<YAML
 # needs to give each actor a cgroup of its own. Without it the worker exits at
 # startup with "while setting up cgroup delegation".
 #
-# This targets the 'master' pool, the only pool with a machine on a
-# single-node cluster. A cluster with separate workers needs the same file
-# under a 99-worker- MachineConfig, since that is where the worker pods run.
+# Two MachineConfigs, one per pool, because a MachineConfig selects exactly one
+# pool and the worker pods that need this run on whichever pool schedules them
+# -- never a master on a cluster with dedicated workers, since those masters
+# are tainted NoSchedule. The worker document is inert where the worker pool
+# has no machines, as on a single node.
 #
-# Applying this drains and reboots each machine in the pool. On a single-node
-# cluster that is an outage -- see docs/guides/openshift.md.
-apiVersion: machineconfiguration.openshift.io/v1
-kind: MachineConfig
-metadata:
-  name: 99-master-ate-cgroup-delegation
-  labels:
-    machineconfiguration.openshift.io/role: master
-spec:
-  config:
-    ignition:
-      version: 3.4.0
-    storage:
-      files:
-      - path: /etc/crio/crio.conf.d/99-ate-cgroup-delegation.conf
-        mode: 0644
-        overwrite: true
-        contents:
-          source: data:text/plain;charset=utf-8;base64,${b64}
+# Applying this drains and reboots every machine in both pools. On a
+# single-node cluster that is an outage -- see docs/guides/openshift.md.
 YAML
+
+{
+  emit master
+  echo '---'
+  emit worker
+} >> "${out}"
 
 echo "wrote ${out}"

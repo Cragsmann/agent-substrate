@@ -21,7 +21,10 @@ nothing beyond it. Every file under `openshift/` carries a header explaining
 what it grants and what denial produced it; this guide is the order to apply
 them in.
 
-Verified against a single-node OpenShift 5.1 cluster.
+Verified against OpenShift 5.1, both single-node and three masters plus three
+workers. The two shapes differ in ways that matter here: only the second runs
+the workloads on machines that are not masters, and so only the second
+exercises the `worker` half of [step 4](#4-node-configuration).
 
 ## What is different on OpenShift
 
@@ -49,8 +52,9 @@ You need:
 - An `ate-setup` binary, and `ko` only if you intend to build images.
 - Somewhere to put snapshots: either an object storage bucket, or the willingness
   to run the bundled rustfs (step 2).
-- A maintenance window. Step 4 reboots every machine in the pool. On a
-  single-node cluster that is a full outage of several minutes.
+- A maintenance window. Step 4 reboots every machine in both the `master` and
+  `worker` pools. On a single-node cluster that is a full outage of several
+  minutes.
 
 Check the first one before anything else:
 
@@ -192,40 +196,60 @@ oc wait --for=jsonpath='{.data.service-ca\.crt}' \
 
 ## 4. Node configuration
 
-Three `MachineConfig`s. Apply them together — they are a single reboot.
+Three files. Apply them together — they are a single reboot.
 
 ```bash
-oc apply -f openshift/node/99-master-ate-selinux-policy.yaml
-oc apply -f openshift/node/99-master-ate-cgroup-delegation.yaml
-oc apply -f openshift/node/99-master-ate-var-lib-label.yaml
+oc apply -f openshift/node/99-ate-selinux-policy.yaml
+oc apply -f openshift/node/99-ate-cgroup-delegation.yaml
+oc apply -f openshift/node/99-ate-var-lib-label.yaml
 ```
 
 | File | What it installs | Why |
 |---|---|---|
-| `99-master-ate-selinux-policy.yaml` | the `ate_substrate` SELinux module and the two udica templates it inherits from | gives atelet and the workers the domains their SCCs ask for; without it CRI-O cannot resolve the type and the sandbox fails to start |
-| `99-master-ate-cgroup-delegation.yaml` | a CRI-O workload drop-in keyed on `cgroup2-mount-hierarchy-rw.crio.io` | lets a worker pod ask for a read-write cgroup v2 hierarchy instead of remounting one itself |
-| `99-master-ate-var-lib-label.yaml` | a boot-time unit that labels `/var/lib/ate` `container_file_t` | the kubelet creates the hostPath as `var_lib_t`, which atelet may read but not write |
+| `99-ate-selinux-policy.yaml` | the `ate_substrate` SELinux module and the two udica templates it inherits from | gives atelet and the workers the domains their SCCs ask for; without it CRI-O cannot resolve the type and the sandbox fails to start |
+| `99-ate-cgroup-delegation.yaml` | a CRI-O workload drop-in keyed on `cgroup2-mount-hierarchy-rw.crio.io` | lets a worker pod ask for a read-write cgroup v2 hierarchy instead of remounting one itself |
+| `99-ate-var-lib-label.yaml` | a boot-time unit that labels `/var/lib/ate` `container_file_t` | the kubelet creates the hostPath as `var_lib_t`, which atelet may read but not write |
+
+Each file holds *two* `MachineConfig`s, `99-master-…` and `99-worker-…`,
+identical but for the name and the pool they select. Both are needed: a
+`MachineConfig` selects exactly one pool, atelet is a DaemonSet so it runs on
+every node, and on a cluster with dedicated workers the worker pods never land
+on a master — those are tainted `NoSchedule`. A master-only install is the
+shape that works on a single node and then fails on a real cluster, with the
+worker pods stuck at CRI-O being unable to resolve `ate_worker.process`. Where
+the worker pool has no machines, as on a single node, the worker document is
+inert.
+
+Do not hand-copy the pair. Edit the source — the `.cil`, the `.conf`, the
+`.service` — and re-run the matching `generate-machineconfig.sh`, which emits
+both documents from it.
 
 > [!CAUTION]
-> Each of these drains and reboots every machine in the `master` pool. On a
-> single-node cluster the API is unavailable for several minutes. On a cluster
-> with separate worker machines you need the same three files again as
-> `99-worker-…` MachineConfigs, since that is where the worker pods run.
+> This drains and reboots every machine in **both** pools. On a single-node
+> cluster the API is unavailable for several minutes.
 
-Wait for the rollout, and check it did not go `Degraded`:
+Wait for the rollout on both pools, and check neither went `Degraded`:
 
 ```bash
-oc wait --for=condition=Updating=True machineconfigpool/master --timeout=10m
-oc wait --for=condition=Updated=True  machineconfigpool/master --timeout=30m
-oc get mcp master -o jsonpath='{range .status.conditions[?(@.type=="Degraded")]}{.status} {.message}{end}'
+for pool in master worker; do
+  oc wait --for=condition=Updating=True machineconfigpool/$pool --timeout=10m
+done
+for pool in master worker; do
+  oc wait --for=condition=Updated=True machineconfigpool/$pool --timeout=45m
+  oc get mcp $pool -o jsonpath='{range .status.conditions[?(@.type=="Degraded")]}{.status} {.message}{end}'
+done
 ```
 
-Wait for `Updating` first. For the first minutes after the apply the pool still
-carries the conditions of the update before it — `Updated=True`,
-`Updating=False` — so waiting on `Updated=True` alone returns immediately,
-against the *previous* rollout, and everything after it runs on a node that has
-not rebooted yet. The Machine Config Operator took three minutes to set
-`Updating=True` on the single-node cluster this guide was written against.
+Wait for `Updating` on both pools *before* waiting on `Updated` on either. For
+the first minutes after the apply a pool still carries the conditions of the
+update before it — `Updated=True`, `Updating=False` — so waiting on
+`Updated=True` alone returns immediately, against the *previous* rollout, and
+everything after it runs on a node that has not rebooted yet. The Machine
+Config Operator took three minutes to set `Updating=True` on the single-node
+cluster this guide was written against, and twelve seconds on the
+three-and-three cluster. The two pools roll in parallel, but within a pool
+machines are drained one at a time, so budget on the order of ten minutes per
+machine in the larger pool.
 
 > [!IMPORTANT]
 > **Do not hand-edit a file one of these owns.** If `/etc/crio/crio.conf.d/99-ate-cgroup-delegation.conf`
@@ -237,15 +261,23 @@ not rebooted yet. The Machine Config Operator took three minutes to set
 > `openshift/node/selinux/ate_substrate.cil`), re-run the matching
 > `generate-machineconfig.sh`, and apply.
 
-Verify on the node once it is back:
+Verify on the nodes once they are back. Check at least one machine from each
+pool — the whole point of the pair above is that the worker pool is configured
+too, and only a worker node proves it:
 
 ```bash
-ssh core@<node> 'cat /etc/crio/crio.conf.d/99-ate-cgroup-delegation.conf; \
-  semodule -l | grep ate_substrate; getenforce; ls -Zd /var/lib/ate'
+for node in $(oc get nodes -o name); do
+  echo "== $node"
+  oc debug -q "$node" -- chroot /host sh -c \
+    'cat /etc/crio/crio.conf.d/99-ate-cgroup-delegation.conf; \
+     semodule -l | grep ate_substrate; getenforce; ls -Zd /var/lib/ate'
+done
 ```
 
-Expect the drop-in's three lines, `ate_substrate`, `Enforcing`, and
-`system_u:object_r:container_file_t:s0`.
+Expect, on every node, the drop-in's three lines, `ate_substrate`,
+`Enforcing`, and `system_u:object_r:container_file_t:s0`. `oc debug` is used
+rather than `ssh` because it needs no key and works on a cluster whose nodes
+have no routable address.
 
 ## 5. Install the control plane
 
@@ -434,6 +466,22 @@ KO_DOCKER_REPO=localhost:5001/ate-images \
   ko build -B --insecure-registry ./cmd/atecontroller
 ```
 
+`oc whoami -t` prints nothing — and `docker login` then fails with `password is
+empty` — when the kubeconfig authenticates with a client certificate rather
+than a token, which is what an installer-generated `kubeadmin` kubeconfig does.
+Either `oc login` first to trade the credentials for a token, or mint a scoped
+one, which keeps the push off the cluster-admin credential entirely:
+
+```bash
+oc -n ate-images create sa image-pusher
+oc -n ate-images policy add-role-to-user system:image-builder -z image-pusher
+docker login localhost:5001 -u image-pusher \
+  -p "$(oc -n ate-images create token image-pusher --duration=6h)"
+```
+
+`system:image-builder` in one project is push and pull on that project and
+nothing else.
+
 `--insecure-registry` is required: the registry's serving certificate has no
 `localhost` SAN, and the port-forward makes you address it as `localhost`.
 `-B` gives `$KO_DOCKER_REPO/<basename>` rather than `--bare`'s
@@ -529,7 +577,10 @@ device plugin. So what remains is packaging, not policy.
 | `no matches for kind "PodMonitoring" in version "monitoring.googleapis.com/v1"` | the GKE-only monitoring object | the `--openshift` flag is missing |
 | `while setting up cgroup delegation` in a worker | the pool has no `cgroup2-mount-hierarchy-rw.crio.io` annotation, or step 4 was not applied | add the annotation; check the drop-in exists on the node |
 | `listen tcp :443: bind: permission denied` in a worker | `atecontroller` predates the worker sysctl | see [Known gaps](#known-gaps) |
-| `while recording the cache boot ID: … permission denied` in atelet | `/var/lib/ate` is `var_lib_t` | `99-master-ate-var-lib-label.yaml` was not applied, or the unit did not run |
+| `while recording the cache boot ID: … permission denied` in atelet | `/var/lib/ate` is `var_lib_t` | `99-ate-var-lib-label.yaml` was not applied, or the unit did not run — `systemctl status ate-var-lib-label.service` on the node |
+| `Could not get direct transaction lock … BlockingIOError` from `ate-var-lib-label.service` | it ran concurrently with `semodule` in `ate-selinux-policy.service`, which holds the semanage lock for tens of seconds | the unit is ordered after the policy unit and retries; if it still loses, something else on the node holds the lock |
+| worker pods stuck starting, CRI-O cannot resolve `ate_worker.process`, only on worker nodes | the `99-worker-…` half of step 4 is missing | apply the files from step 4 whole; each carries both pools |
+| `error getting credentials - … docker-credential-<helper>: … permission denied` from `ate-setup` or `docker` | a `credsStore` in `~/.docker/config.json` naming a helper the environment cannot run | point `DOCKER_CONFIG` at a directory whose `config.json` has an `auths` entry and no `credsStore` |
 | `authentication required` on an image pull | the `ate-images` pull bindings are missing | `oc apply -f openshift/registry/` |
 | `x509: certificate signed by unknown authority` on an actor image pull | atelet does not trust the internal registry's service CA | `oc apply -f openshift/registry/`, then restart atelet |
 | `machineconfigpool/master Degraded=True` | the on-disk file no longer matches the rendered MachineConfig | restore the file byte for byte; never hand-edit a managed file |

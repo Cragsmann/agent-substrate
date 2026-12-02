@@ -239,25 +239,34 @@ both documents from it.
 Wait for the rollout on both pools, and check neither went `Degraded`:
 
 ```bash
-for pool in master worker; do
+pools=$(oc get mcp -o jsonpath='{range .items[?(@.status.machineCount>0)]}{.metadata.name} {end}')
+for pool in $pools; do
   oc wait --for=condition=Updating=True machineconfigpool/$pool --timeout=10m
 done
-for pool in master worker; do
+for pool in $pools; do
   oc wait --for=condition=Updated=True machineconfigpool/$pool --timeout=45m
   oc get mcp $pool -o jsonpath='{range .status.conditions[?(@.type=="Degraded")]}{.status} {.message}{end}'
 done
 ```
 
-Wait for `Updating` on both pools *before* waiting on `Updated` on either. For
-the first minutes after the apply a pool still carries the conditions of the
-update before it — `Updated=True`, `Updating=False` — so waiting on
+Wait for `Updating` on every pool *before* waiting on `Updated` on any of them.
+For the first minutes after the apply a pool still carries the conditions of
+the update before it — `Updated=True`, `Updating=False` — so waiting on
 `Updated=True` alone returns immediately, against the *previous* rollout, and
-everything after it runs on a node that has not rebooted yet. The Machine
-Config Operator took three minutes to set `Updating=True` on the single-node
-cluster this guide was written against, and twelve seconds on the
-three-and-three cluster. The two pools roll in parallel, but within a pool
-machines are drained one at a time, so budget on the order of ten minutes per
-machine in the larger pool.
+everything after it runs on a node that has not rebooted yet.
+
+The pool list is computed rather than written out because a pool with no
+machines never goes `Updating`. On a single-node cluster the node is in
+`master` and `worker` is empty, so a hardcoded `for pool in master worker`
+blocks for the full `--timeout` on `worker` and then fails — after the real
+rollout has already happened. Deriving the list from `machineCount` also
+covers custom pools, which a hardcoded list silently skips.
+
+Timing varies more than you would expect: the Machine Config Operator set
+`Updating=True` two seconds after the apply on one single-node cluster and
+three minutes after it on another, and twelve seconds on the three-and-three
+cluster. Pools roll in parallel, but within a pool machines are drained one at
+a time, so budget on the order of ten minutes per machine in the largest pool.
 
 > [!IMPORTANT]
 > **Do not hand-edit a file one of these owns.** If `/etc/crio/crio.conf.d/99-ate-cgroup-delegation.conf`

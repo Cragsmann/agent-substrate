@@ -227,6 +227,14 @@ both documents from it.
 > [!CAUTION]
 > This drains and reboots every machine in **both** pools. On a single-node
 > cluster the API is unavailable for several minutes.
+>
+> If a substrate is already running, the drain takes its worker pods with it,
+> and every actor one was hosting ends up `ACTOR_STATE_CRASHED` with `worker
+> pod went away while hosting the actor`. The actor itself survives, as does
+> its last durable snapshot: `kubectl ate revert actor <name> -a <atespace>`
+> puts it back to `ACTOR_STATE_SUSPENDED`, and the next request to it resumes
+> from that snapshot. Only the progress made after the snapshot is lost.
+> Prefer to do step 4 before there is anything running to lose.
 
 Wait for the rollout on both pools, and check neither went `Degraded`:
 
@@ -584,6 +592,8 @@ device plugin. So what remains is packaging, not policy.
 | `authentication required` on an image pull | the `ate-images` pull bindings are missing | `oc apply -f openshift/registry/` |
 | `x509: certificate signed by unknown authority` on an actor image pull | atelet does not trust the internal registry's service CA | `oc apply -f openshift/registry/`, then restart atelet |
 | `machineconfigpool/master Degraded=True` | the on-disk file no longer matches the rendered MachineConfig | restore the file byte for byte; never hand-edit a managed file |
+| `machineconfigpool/<pool> Degraded=True`, `failed to drain node … after 1 hour` | a pod the drain cannot evict, usually a `PodDisruptionBudget` at zero allowed disruptions because the replacement replica cannot schedule | find the blocker in the `machine-config-controller` log; the pool retries on its own once the eviction succeeds, so fix the pod rather than the pool |
+| `ACTOR_STATE_CRASHED`, `worker pod went away while hosting the actor` | the node hosting the worker was drained or rebooted — step 4 does this to every node | `kubectl ate revert actor <name> -a <atespace>`, then send it a request to resume from its last snapshot |
 
 `openshift/experiments/cgroup-delegation-pod.yaml` reproduces the worker's
 cgroup setup with nothing else deployed, which is the fastest way to tell a

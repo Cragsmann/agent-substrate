@@ -12,8 +12,15 @@ pf=$!
 trap 'kill "${pf}" 2>/dev/null || true' EXIT
 until curl -sf http://localhost:5001/v2/ >/dev/null; do sleep 1; done
 
+# Build for every architecture the cluster's nodes run, not the workstation's:
+# an amd64 counter on arm64 nodes (e.g. CRC on Apple Silicon) crashes the
+# golden actor with "exec format error" from runsc.
+platforms=()
+for arch in $(oc get nodes -o jsonpath='{.items[*].status.nodeInfo.architecture}' | tr ' ' '\n' | sort -u); do
+  platforms+=("--platform=linux/${arch}")
+done
 ref="$(KO_DOCKER_REPO=localhost:5001 go run github.com/google/ko@v0.18.0 \
-  build --platform linux/amd64 -B ./demos/counter)"
+  build "${platforms[@]}" -B ./demos/counter)"
 echo "counter image: ${ref}"
 
 cd demos/counter

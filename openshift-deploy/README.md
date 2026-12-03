@@ -104,7 +104,7 @@ Demo images aren't published to ghcr, so the counter is built from source:
 
 ```bash
 oc port-forward -n ate-system svc/kind-registry 5001:5000 &
-KO_DOCKER_REPO=localhost:5001 go run github.com/google/ko@v0.18.0 build --platform linux/amd64 -B ./demos/counter
+KO_DOCKER_REPO=localhost:5001 go run github.com/google/ko@v0.18.0 build --platform linux/$(oc get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}') -B ./demos/counter
 ```
 
 The script resets the demo templates to pristine, then edits them in the worktree to replace the `ko://` refs with digest-pinned images:
@@ -159,7 +159,7 @@ scripts/08-claude-multiplex.sh    # deploys, then opens the dashboard on the fir
 
 The installer builds the agent image with `docker buildx`. With only podman installed, [scripts/podman-docker/docker](scripts/podman-docker/docker) stands in for it:
 
-- It runs `podman build` for linux/amd64.
+- It runs `podman build` for the platform buildx asks for.
 - On macOS, podman builds inside its VM, which can't reach the `localhost:5001` port-forward. So the wrapper saves the image and pushes it from the host with `crane`.
 - It then writes the digest file that buildx would have written.
 

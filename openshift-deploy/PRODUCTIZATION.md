@@ -155,7 +155,6 @@ Ordered by priority. Downstream-only work, such as the Operator and the SELinux 
 | P1 | S3 snapshot storage in the installer without Google Cloud settings | The storage plugin already supports S3 | M |
 | P1 | TokenReview authentication in ate-api-server | Lets OpenShift users authenticate as themselves | M |
 | P1 | OpenShift lane in upstream CI | Catches regressions early | M |
-| P1 | Let the local-registry replacement point at a TLS registry | `parseRef` in the image cache forces an insecure pull for any rewritten ref, so the developer workflow of pushing to `localhost` and rewriting cannot target an HTTPS registry such as the OpenShift internal registry. Customers referencing the registry directly need the P0 pull-secret and CA change instead | S |
 | P2 | microVM file staging outside kind | The installer stages with local docker and for one architecture | S to M |
 
 ## Suggested phases

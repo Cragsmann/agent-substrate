@@ -47,8 +47,10 @@ until curl -sf http://localhost:5001/v2/ >/dev/null; do sleep 1; done
 
 export PATH="${SCRIPTS_DIR}/podman-docker:${PATH}"
 # The kind profile ignores KO_DEFAULTPLATFORMS and builds for the host arch,
-# so the nodes' platform has to be a flag.
-ate_setup --rollout-timeout 600s --ko-default-platforms=linux/amd64 \
+# so the nodes' platforms have to be a flag: an amd64 image on arm64 nodes
+# (e.g. CRC on Apple Silicon) crashes actors with "exec format error".
+platforms="$(oc get nodes -o jsonpath='{.items[*].status.nodeInfo.architecture}' | tr ' ' '\n' | sort -u | sed 's/^/linux\//' | paste -sd, -)"
+ate_setup --rollout-timeout 600s --ko-default-platforms="${platforms}" \
   --image-repo "${ATE_IMAGE_REPO}" --image-tag "${ATE_TAG}" \
   deploy demo claude-code-multiplex >/tmp/ate-claude.log 2>&1 &
 deploy=$!
